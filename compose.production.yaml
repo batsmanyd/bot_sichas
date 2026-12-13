@@ -1,3 +1,4 @@
+name: sichas-standalone-prod
 services:
   postgres:
     image: postgres:16

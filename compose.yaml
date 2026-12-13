@@ -1,3 +1,4 @@
+name: sichas-standalone-local
 services:
   app:
     build: .

@@ -25,16 +25,11 @@ if (os.getenv("SICHAS_LOCAL_DEMO") != "1"
 ROLES = {
     "anna": ("900000001", "Анна · участник"),
     "maxim": ("900000002", "Максим · участник"),
-    "customer": ("900000003", "Вера · заказчик"),
-    "worker": ("900000004", "Олег · исполнитель"),
     "organizer": ("900000005", "Ирина · организатор"),
     "coordinator": ("900000006", "Лев · координатор"),
-    "moderator": ("900000007", "Майя · модератор поручений"),
     "admin": ("900000008", "Денис · администратор"),
     "new": ("900000009", "Новый участник"),
 }
-os.environ["PRIVATE_TASK_TELEGRAM_IDS"] = ",".join(ROLES[role][0] for role in ("customer", "worker"))
-os.environ["TASK_MODERATOR_TELEGRAM_IDS"] = ROLES["moderator"][0]
 os.environ["ADMIN_TELEGRAM_IDS"] = ROLES["admin"][0]
 
 for name in ("SECRET_KEY", "SELFIE_ENCRYPTION_KEY"):
@@ -106,7 +101,6 @@ def demo_switch():
                 clock_offset += timedelta(hours=1, minutes=1)
                 main.process_presence_reminders()
                 main.process_company_watches()
-                main.expire_tasks()
                 main.process_user_telegram_outbox()
             return redirect("/demo")
         if request.form.get("deliver") == "now":

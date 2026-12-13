@@ -15,12 +15,6 @@ const {chromium}=require('playwright');
     await page.locator('#accountState').getByText('Профиль',{exact:true}).waitFor();
     return page;
   }
-  async function tasks(page, scope='mine'){
-    await page.locator('nav [data-page=home]').click();
-    await page.locator('#openPrivateTasks').click();
-    await page.locator('#taskWorkspace').waitFor();
-    if(scope==='available')await page.locator('#taskShowAvailable').click();
-  }
   async function deeds(page, reopen=false){
     if(reopen)await page.locator('#closeGoodDeeds').click();
     else await page.locator('nav [data-page=home]').click();
@@ -64,37 +58,6 @@ const {chromium}=require('playwright');
     await owner.locator('#openGoodDeeds').click();
     await owner.locator('#goodDeedsDialog').waitFor();
     await owner.locator('#closeGoodDeeds').click();
-    console.log('Browser: category changes preserve navigation, and invalid meeting time keeps the form open.');
-    await tasks(owner);
-    await owner.locator('#privateTasksDialog details:has(#privateTaskForm) > summary').click();
-    for(const [field,value] of Object.entries({title:'Проверочная редактура',description:'Безопасное дистанционное оформление текста',budget:35})){
-      await owner.locator('#privateTaskForm [name='+field+']').fill(String(value));
-    }
-    await owner.locator('#taskAmountPreview').getByText(/Исполнителю.*комиссия.*всего заказчику/).waitFor();
-    await owner.getByRole('button',{name:'Отправить на модерацию'}).click();
-    await owner.getByText('На проверке',{exact:true}).waitFor();
-    await tasks(admin);
-    await admin.getByRole('button',{name:'Одобрить',exact:true}).click();
-    await admin.getByText('Одобрено',{exact:true}).waitFor();
-    await tasks(worker,'available');
-    await worker.getByRole('button',{name:'Откликнуться',exact:true}).click();
-    await worker.getByRole('button',{name:'Отозвать отклик',exact:true}).click();
-    await worker.getByRole('button',{name:'Откликнуться',exact:true}).click();
-    await worker.getByRole('button',{name:'Отозвать отклик',exact:true}).waitFor();
-    await tasks(owner);
-    await owner.getByRole('button',{name:/Назначить/}).click();
-    await owner.getByText('Назначено',{exact:true}).waitFor();
-    await tasks(worker);
-    await worker.getByRole('button',{name:'Отправить результат'}).click();
-    await worker.locator('#taskResultForm textarea').fill('Исправления готовы');
-    await worker.getByRole('button',{name:'Передать результат'}).click();
-    await worker.getByText('Результат отправлен',{exact:true}).waitFor();
-    await tasks(owner);
-    await owner.getByRole('button',{name:'Принять результат'}).click();
-    await owner.getByText('Принято',{exact:true}).waitFor();
-    for(const page of [owner, worker, admin])await page.locator('#taskBack').click();
-    console.log('Browser: task creation → independent approval → application → assignment → delivery → acceptance.');
-
     await deeds(owner);
     await owner.locator('#newGoodDeed summary').click();
     const now=new Date(Date.now()+120*60000);

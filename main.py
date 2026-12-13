@@ -101,8 +101,9 @@ SELFIE_ENCRYPTION_KEY_VERSION = (
 )
 
 app = Flask(__name__, static_folder=None)
+app.config["SESSION_COOKIE_NAME"] = "sichas_session"
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.secret_key = hashlib.sha256(f"{secret_seed}|seichas-session".encode()).hexdigest()
+app.secret_key = hashlib.sha256(f"{secret_seed}|sichas-standalone-session".encode()).hexdigest()
 selfie_cipher = Fernet(base64.urlsafe_b64encode(
     hashlib.sha256(selfie_key_seed.encode()).digest()
 ))
@@ -1298,8 +1299,6 @@ def presence_reminder_loop():
             with app.app_context():
                 process_presence_reminders()
                 process_company_watches()
-                expire_tasks()
-                expire_task_materials()
                 expire_launch_data()
                 worker_progress("maintenance")
         except Exception:
@@ -1540,7 +1539,7 @@ def health():
 
 @app.get("/api/version")
 def api_version():
-    return jsonify(version=APP_VERSION)
+    return jsonify(version=APP_VERSION, product="sichas")
 
 
 @app.get("/api/session")
@@ -4536,16 +4535,7 @@ def private_task_access():
 
 
 def private_task_user(user):
-    allowed = {value.strip() for value in os.getenv("PRIVATE_TASK_TELEGRAM_IDS", "").split(",")}
-    if not user or user_hidden(user.id):
-        return None
-    if user.telegram_id in (ADMIN_TELEGRAM_IDS | task_moderator_ids()):
-        return user
-    override = db.session.get(ReleaseSetting, f"task_access:{user.id}")
-    if override is not None:
-        return user if json.loads(override.value) else None
-    return user if user.telegram_id in allowed or corporate_name(user) else None
-
+    return None
 
 def task_peer_allowed(owner_id, candidate_id):
     if not private_task_user(db.session.get(User, owner_id)):
@@ -4586,220 +4576,8 @@ def task_item(task, user, admin):
     }
 
 
-@app.route("/api/private/tasks", methods=["GET", "POST"])
-@login_required
-def private_tasks():
-    user = private_task_access()
-    if not user:
-        return jsonify(error="Раздел доступен участникам закрытой группы"), 403
-    admin = user.telegram_id in (ADMIN_TELEGRAM_IDS | task_moderator_ids())
-    if request.method == "GET":
-        query = PrivateTask.query
-        if not admin:
-            query = query.filter((PrivateTask.owner_id == user.id) | (PrivateTask.assignee_id == user.id)
-                                 | (PrivateTask.status == "approved"))
-        scope = request.args.get("scope", "all")
-        city = request.args.get("city", "").strip()[:100]
-        country = request.args.get("country", "").strip().upper()
-        category = request.args.get("category", "")
-        currency = request.args.get("currency", "")
-        deadline = request.args.get("deadline", "")
-        limits = [request.args.get(key, "") for key in ("budget_min", "budget_max")]
-        if (scope not in {"all", "available", "mine"} or country and not re.fullmatch(r"[A-Z]{2}", country)
-                or category and category not in TASK_CATEGORIES or currency and currency not in TASK_CURRENCIES
-                or deadline not in {"", "24h", "7d"} or any(value and not re.fullmatch(r"[0-9]{1,6}", value) for value in limits)):
-            return jsonify(error="Проверьте фильтры поручений"), 400
-        minimum, maximum = [int(value) if value else None for value in limits]
-        if minimum is not None and maximum is not None and minimum > maximum:
-            return jsonify(error="Минимальная сумма превышает максимальную"), 400
-        now = utcnow()
-        query = query.outerjoin(TaskDetails)
-        available = (PrivateTask.status == "approved") & (PrivateTask.owner_id != user.id) & (
-            TaskDetails.due_at.is_(None) | (TaskDetails.due_at > now)
-        )
-        if scope == "available":
-            enabled = launch_modules()["tasks"] and task_policy()["enabled"]
-            query = query.filter(available, enabled)
-        elif scope == "mine" and not admin:
-            applied = db.session.query(TaskApplication.task_id).filter_by(user_id=user.id)
-            query = PrivateTask.query.outerjoin(TaskDetails).filter(
-                (PrivateTask.owner_id == user.id) | (PrivateTask.assignee_id == user.id) | PrivateTask.id.in_(applied))
-        elif not admin:
-            query = query.filter((PrivateTask.owner_id == user.id) | (PrivateTask.assignee_id == user.id) | available)
-        if country:
-            query = query.filter(TaskDetails.country == country)
-        if category:
-            query = query.filter(PrivateTask.category == category)
-        if currency:
-            query = query.filter(func.coalesce(TaskDetails.currency, "BYN") == currency)
-        if deadline:
-            query = query.filter(TaskDetails.due_at > now, TaskDetails.due_at <= now + timedelta(days=1 if deadline == "24h" else 7))
-        if minimum is not None:
-            query = query.filter(PrivateTask.budget >= minimum)
-        if maximum is not None:
-            query = query.filter(PrivateTask.budget <= maximum)
-        items = []
-        for task in query.order_by(PrivateTask.id.desc()).yield_per(50):
-            details = db.session.get(TaskDetails, task.id)
-            if city and (not details or not details.city or details.city.casefold() != city.casefold()):
-                continue
-            if scope == "available" or not admin and user.id not in (task.owner_id, task.assignee_id):
-                if not task_peer_allowed(task.owner_id, user.id) or not task_conditions_safe(task):
-                    continue
-            items.append(task_item(task, user, admin))
-            if len(items) == 100:
-                break
-        policy = task_policy()
-        return jsonify(items=items, fee_bps=policy["fee_bps"], max_budget=policy["max_budget"],
-                       enabled=policy["enabled"] and launch_modules()["tasks"], categories=enabled_task_categories(), category_labels=TASK_CATEGORIES, currencies=sorted(TASK_CURRENCIES), moderator=admin, csrf_token=admin_csrf_token() if admin else None,
-                       reputation={"completed": PrivateTask.query.filter_by(assignee_id=user.id, status="accepted").count()})
-    if not completed_profile(user):
-        return jsonify(error="Сначала заполните профиль"), 403
-    if not task_policy()["enabled"] or not launch_modules()["tasks"]:
-        return jsonify(error="Создание поручений приостановлено"), 409
-    data = json_body()
-    category, budget = data.get("category"), data.get("budget")
-    title, description = str(data.get("title") or "").strip(), str(data.get("description") or "").strip()
-    if not isinstance(category, str) or category not in enabled_task_categories() or type(budget) is not int or not 1 <= budget <= task_policy()["max_budget"]:
-        return jsonify(error="Выберите разрешённую категорию и укажите вознаграждение"), 400
-    if not 3 <= len(title) <= 100 or not 10 <= len(description) <= 500:
-        return jsonify(error="Укажите название и описание поручения"), 400
-    terms = parse_task_terms(category, data)
-    if terms is None:
-        return jsonify(error="Проверьте город, страну, срок, валюту и требования к результату"), 400
-    if prohibited_activity(title, description, terms["requirements"]):
-        return jsonify(error="Поручение должно быть безопасным и не должно затрагивать частные данные"), 400
-    transaction_lock(User.query.filter_by(id=user.id), User.id)
-    if not consume_action(user.id, "private_task", 5, 3600):
-        return jsonify(error="Слишком много поручений за час"), 429
-    task = PrivateTask(owner_id=user.id, category=category, title=title, description=description,
-                       budget=budget, status="pending")
-    db.session.add(task)
-    db.session.flush()
-    db.session.add(TaskDetails(task_id=task.id, organization=corporate_name(user), **terms))
-    db.session.add(TaskActivity(task_id=task.id, actor_id=user.id, action="create", status="pending"))
-    db.session.commit()
-    return jsonify(item=task_item(task, user, admin)), 201
 
 
-@app.post("/api/private/tasks/<int:task_id>/action")
-@login_required
-def private_task_action(task_id):
-    user = private_task_access()
-    if not user:
-        return jsonify(error="Нет доступа"), 403
-    admin = user.telegram_id in (ADMIN_TELEGRAM_IDS | task_moderator_ids())
-    task = transaction_lock(PrivateTask.query.filter_by(id=task_id), PrivateTask.id)
-    if not task or not (admin or user.id in (task.owner_id, task.assignee_id) or db.session.get(TaskApplication, (task.id, user.id)) or (task.status == "approved" and task_peer_allowed(task.owner_id, user.id))):
-        abort(404)
-    data = json_body()
-    action = data.get("action")
-    details = db.session.get(TaskDetails, task.id)
-    if task.status in EXPIRABLE_TASK_STATES and task_deadline_passed(details):
-        task.status = "expired"
-        record_task_change(task, None, "expired")
-        db.session.commit()
-        task = transaction_lock(PrivateTask.query.filter_by(id=task_id), PrivateTask.id)
-        if not task:
-            abort(404)
-    before_status = task.status
-    previous_assignee = task.assignee_id
-    application_changed = False
-    if action in ("approve", "apply", "assign", "reopen") and (not task_policy()["enabled"] or not launch_modules()["tasks"]):
-        return jsonify(error="Публикация и назначение поручений приостановлены"), 409
-    if action in ("apply", "assign", "start", "submit", "reopen") and not completed_profile(user):
-        return jsonify(error="Сначала заполните профиль"), 403
-    if action in ("apply", "assign") and not task_conditions_safe(task):
-        return jsonify(error="Поручение больше не соответствует правилам"), 409
-    if action in ("approve", "apply", "assign") and details and details.due_at and normalize_dt(details.due_at) <= utcnow():
-        return jsonify(error="Срок поручения истёк"), 409
-    owner, assignee = task.owner_id == user.id, task.assignee_id == user.id
-    if not admin and not owner and action not in ("withdraw", "refuse", "dispute", "confirm_cancel") and not task_peer_allowed(task.owner_id, user.id):
-        abort(404)
-    if owner and previous_assignee and action == "accept" and not task_peer_allowed(user.id, previous_assignee):
-        return jsonify(error="При ограничении контакта результат принимает модератор через спор"), 409
-    text = str(data.get("text") or "").strip()
-    if action in ("approve", "reject", "resolve_accept", "resolve_refuse"):
-        if not admin or owner or assignee or not verify_admin_csrf():
-            return jsonify(error="Действие доступно независимому модератору"), 403
-        transitions = {"approve": ("pending", "approved"), "reject": ("pending", "rejected"),
-                       "resolve_accept": ("disputed", "accepted"), "resolve_refuse": ("disputed", "refused")}
-        before, after = transitions[action]
-        if action == "approve" and not task_conditions_safe(task):
-            return jsonify(error="Поручение больше не соответствует правилам"), 409
-        if action == "resolve_accept" and not task.result:
-            return jsonify(error="Подтвердить завершение можно только при наличии результата"), 409
-        if task.status != before:
-            return jsonify(error="Решение уже принято или действие недоступно"), 409
-        task.status = after
-    elif action == "apply" and not owner and task.status == "approved":
-        if details and details.city and not worker_matches_area(user.id, details):
-            return jsonify(error="Укажите этот город в своём районе работы"), 409
-        if TaskActivity.query.filter_by(task_id=task.id, actor_id=user.id, action="approve").first():
-            return jsonify(error="Модератор своего решения не может принять это поручение"), 403
-        if not db.session.get(TaskApplication, (task.id, user.id)):
-            db.session.add(TaskApplication(task_id=task.id, user_id=user.id))
-            application_changed = True
-    elif action == "withdraw" and not owner and not assignee:
-        application = db.session.get(TaskApplication, (task.id, user.id))
-        if application:
-            db.session.delete(application)
-            application_changed = True
-    elif action == "cancel" and owner and task.status in {"pending", "approved", "assigned", "in_progress"}:
-        task.status = "cancel_requested" if task.assignee_id else "cancelled"
-    elif action == "confirm_cancel" and assignee and task.status == "cancel_requested":
-        task.status = "cancelled"
-    elif action == "reopen" and owner and task.status in {"refused", "cancelled", "expired"} and not task.result and (task.status != "expired" or not task.assignee_id):
-        deadline = data.get("due_at")
-        due_at = _parse_start(deadline) if isinstance(deadline, str) else None
-        if not due_at or not utcnow() < due_at <= utcnow()+timedelta(days=90):
-            return jsonify(error="Укажите будущий срок в пределах 90 дней"), 400
-        if not details:
-            details = TaskDetails(task_id=task.id, requirements="", currency="BYN", fee_bps=0)
-            db.session.add(details)
-        details.due_at = due_at
-        if previous_assignee:
-            TaskApplication.query.filter_by(task_id=task.id, user_id=previous_assignee).delete()
-        task.assignee_id, task.dispute, task.status = None, None, "pending"
-    elif action == "start" and assignee and task.status == "assigned":
-        task.status = "in_progress"
-    elif action == "assign" and owner and task.status == "approved":
-        target = data.get("user_id")
-        if type(target) is not int or not db.session.get(TaskApplication, (task.id, target)) or not private_task_user(db.session.get(User, target)) or not task_peer_allowed(user.id, target) or (details and details.city and not worker_matches_area(target, details)):
-            return jsonify(error="Выберите доступного участника из откликов"), 400
-        task.assignee_id, task.status = target, "assigned"
-    elif action == "submit" and assignee and task.status in {"assigned", "in_progress"} and 5 <= len(text) <= 500:
-        if details and details.due_at and normalize_dt(details.due_at) <= utcnow():
-            return jsonify(error="Срок поручения истёк. Вы можете открыть спор"), 409
-        photos = data.get("photos", [])
-        if not isinstance(photos, list) or len(photos) > 3:
-            return jsonify(error="Можно приложить до трёх фотографий"), 400
-        try:
-            images = [sanitized_photo(photo) for photo in photos]
-        except (ValueError, OSError, Image.DecompressionBombError):
-            return jsonify(error="Загрузите корректное изображение JPEG, PNG или WebP"), 400
-        if task.category == "public_photo" and not images:
-            return jsonify(error="Добавьте фотографию результата"), 400
-        for image in images:
-            db.session.add(TaskMaterial(task_id=task.id, image=encrypt_selfie(image)))
-        task.result, task.status = text, "submitted"
-    elif action == "accept" and owner and task.status == "submitted":
-        task.status = "accepted"
-    elif action == "refuse" and assignee and task.status in {"assigned", "in_progress", "expired"}:
-        task.status = "refused"
-    elif action == "refuse" and owner and task.status == "submitted" and 5 <= len(text) <= 300:
-        task.dispute, task.status = text, "refused"
-    elif action == "dispute" and (
-        (owner and (task.status in {"submitted", "cancel_requested"} or task.status == "expired" and task.assignee_id)) or
-        (assignee and (task.status in ("assigned", "in_progress", "submitted", "cancel_requested", "expired") or (task.status == "refused" and task.result and not task_refusal_resolved(task.id))))
-    ) and 5 <= len(text) <= 300:
-        task.dispute, task.status = text, "disputed"
-    else:
-        return jsonify(error="Действие недоступно для вашей роли или статуса поручения"), 409
-    if task.status != before_status or application_changed:
-        record_task_change(task, user.id, action, previous_assignee)
-    db.session.commit()
-    return jsonify(item=task_item(task, user, admin))
 
 
 def delete_private_features(user_id):
@@ -4953,42 +4731,8 @@ def expire_task_materials():
     db.session.commit()
 
 
-@app.get("/api/private/tasks/<int:task_id>/materials/<int:material_id>")
-@login_required
-def task_material_download(task_id, material_id):
-    user = private_task_access()
-    task = db.session.get(PrivateTask, task_id) if user else None
-    if not task or (user.id not in (task.owner_id, task.assignee_id)
-                    and user.telegram_id not in (ADMIN_TELEGRAM_IDS | task_moderator_ids())):
-        abort(404)
-    material = TaskMaterial.query.filter_by(id=material_id, task_id=task_id).first()
-    value = decrypt_selfie(material.image) if material else None
-    if not value:
-        abort(404)
-    return Response(base64.b64decode(value.split(",", 1)[1]), mimetype="image/jpeg",
-                    headers={"Content-Disposition": 'attachment; filename="result.jpg"'})
 
 
-@app.route("/api/admin/release-settings", methods=["GET", "POST"])
-@admin_required
-def release_settings():
-    if request.method == "POST":
-        if not verify_admin_csrf():
-            return jsonify(error="CSRF-проверка не пройдена"), 403
-        data = json_body()
-        categories, max_budget, fee, enabled = (data.get(key) for key in DEFAULT_TASK_POLICY)
-        if not isinstance(categories, list) or not categories or any(
-            not isinstance(key, str) or key not in TASK_CATEGORIES for key in categories
-        ) or type(max_budget) is not int or not 1 <= max_budget <= 100000 or type(fee) is not int or not 0 <= fee <= 5000 or type(enabled) is not bool:
-            return jsonify(error="Проверьте параметры поручений"), 400
-        policy = {"categories": sorted(set(categories)), "max_budget": max_budget, "fee_bps": fee, "enabled": enabled}
-        insert = postgresql_insert if engine.dialect.name == "postgresql" else sqlite_insert
-        statement = insert(ReleaseSetting).values(key="task_policy", value=json.dumps(policy))
-        db.session.execute(statement.on_conflict_do_update(index_elements=["key"], set_={"value": statement.excluded.value}))
-        db.session.add(ModerationAction(moderator_id=current_user().id, action="task_policy",
-                                        metadata_json=json.dumps(policy)))
-        db.session.commit()
-    return jsonify(policy=task_policy(), categories=TASK_CATEGORIES, csrf_token=admin_csrf_token())
 
 
 def corporate_name(user):
@@ -4996,41 +4740,6 @@ def corporate_name(user):
     return setting.value if setting else None
 
 
-@app.route("/api/admin/corporate-customers", methods=["GET", "POST"])
-@admin_required
-def corporate_customers():
-    if request.method == "POST":
-        if not verify_admin_csrf():
-            return jsonify(error="CSRF-проверка не пройдена"), 403
-        data = json_body()
-        account = data.get("account")
-        organization = data.get("organization")
-        if not isinstance(account, str) or not re.fullmatch(r"\d{1,20}", account) or not isinstance(organization, str):
-            return jsonify(error="Укажите Telegram ID и организацию"), 400
-        organization = organization.strip()
-        if organization and not 2 <= len(organization) <= 120:
-            return jsonify(error="Название организации должно содержать от 2 до 120 символов"), 400
-        user = User.query.filter_by(telegram_id=account).first()
-        if not user:
-            return jsonify(error="Пользователь должен сначала зарегистрироваться"), 404
-        transaction_lock(User.query.filter_by(id=user.id), User.id)
-        key = f"corporate:{user.id}"
-        existing = db.session.get(ReleaseSetting, key)
-        if organization and not existing:
-            db.session.add(ReleaseSetting(key=key, value=organization))
-        elif organization:
-            existing.value = organization
-        elif existing:
-            db.session.delete(existing)
-        db.session.add(ModerationAction(moderator_id=current_user().id, action="corporate_access",
-                                        metadata_json=json.dumps({"user_id": user.id, "enabled": bool(organization)})))
-        db.session.commit()
-    items = []
-    for setting in ReleaseSetting.query.filter(ReleaseSetting.key.startswith("corporate:")).order_by(ReleaseSetting.key):
-        user = db.session.get(User, int(setting.key.split(":")[1]))
-        if user:
-            items.append({"account": user.telegram_id, "organization": setting.value})
-    return jsonify(items=items, csrf_token=admin_csrf_token())
 
 
 @app.get("/api/admin/release-metrics")
@@ -5112,7 +4821,12 @@ MEETING_ENTRY_ENDPOINTS = {"create_meeting", "repeat_meeting", "express_interest
 
 def launch_modules():
     setting = db.session.get(ReleaseSetting, "launch_modules")
-    return json.loads(setting.value) if setting else DEFAULT_MODULES
+    modules = dict(DEFAULT_MODULES)
+    if setting:
+        modules.update(json.loads(setting.value))
+    for module in ['tasks']:
+        modules[module] = False
+    return modules
 
 
 def write_release_setting(key, value):
@@ -5287,54 +5001,8 @@ def admin_organizer_coordinators(organizer_id):
     return jsonify(ok=True)
 
 
-@app.route("/api/private/task-work-area", methods=["GET", "POST", "DELETE"])
-@login_required
-def task_work_area():
-    user = private_task_access()
-    if not user:
-        abort(403)
-    if request.method != "GET":
-        transaction_lock(User.query.filter_by(id=user.id), User.id)
-    area = db.session.get(TaskWorkArea, user.id)
-    if request.method == "DELETE":
-        if area:
-            db.session.delete(area)
-            db.session.commit()
-        return jsonify(area=None)
-    if request.method == "POST":
-        if not completed_profile(user):
-            return jsonify(error="Сначала заполните профиль"), 403
-        data = json_body()
-        city, country = str(data.get("city") or "").strip(), str(data.get("country") or "").strip().upper()
-        if not 2 <= len(city) <= 100 or not re.fullmatch(r"[A-Z]{2}", country):
-            return jsonify(error="Укажите город и двухбуквенный код страны"), 400
-        if not area:
-            area = TaskWorkArea(user_id=user.id)
-            db.session.add(area)
-        area.city, area.country = city, country
-        db.session.commit()
-    return jsonify(area={"city": area.city, "country": area.country} if area else None)
 
 
-@app.get("/api/private/tasks/<int:task_id>/workers")
-@login_required
-def task_workers(task_id):
-    user = private_task_access()
-    task = db.session.get(PrivateTask, task_id) if user else None
-    if not task or task.owner_id != user.id:
-        abort(404)
-    details = db.session.get(TaskDetails, task_id)
-    if (task.status != "approved" or not details or not details.city or task_deadline_passed(details)
-            or not launch_modules()["tasks"] or not task_policy()["enabled"] or not task_conditions_safe(task)):
-        return jsonify(count=0)
-    # Only aggregate consenting workers. Individual identities appear after an application.
-    candidates = TaskWorkArea.query.filter(
-        TaskWorkArea.country == details.country,
-        TaskWorkArea.user_id != user.id
-    )
-    return jsonify(count=sum(bool(area.city.casefold() == details.city.casefold()
-                                  and private_task_user(db.session.get(User, area.user_id))
-                                  and task_peer_allowed(user.id, area.user_id)) for area in candidates))
 
 
 def record_daily_activity(user):
@@ -5483,48 +5151,8 @@ def expire_tasks():
         db.session.commit()
 
 
-@app.route("/api/private/task-alerts", methods=["GET", "POST"])
-@login_required
-def private_task_alerts():
-    user = private_task_access()
-    if not user:
-        abort(403)
-    if request.method == "POST":
-        transaction_lock(User.query.filter_by(id=user.id), User.id)
-    preference = db.session.get(TaskAlertPreference, user.id)
-    if request.method == "POST":
-        data = json_body()
-        matching, events = data.get("matching"), data.get("events")
-        if type(matching) is not bool or type(events) is not bool:
-            return jsonify(error="Выберите оба параметра уведомлений"), 400
-        if preference is None:
-            preference = TaskAlertPreference(user_id=user.id, matching=matching, events=events, revision=1)
-            db.session.add(preference)
-        elif (matching, events) != (preference.matching, preference.events):
-            preference.matching, preference.events = matching, events
-            preference.revision += 1
-        db.session.commit()
-    return jsonify(matching=bool(preference and preference.matching), events=bool(preference and preference.events))
 
 
-@app.post("/api/admin/users/<int:user_id>/task-access")
-@admin_required
-def admin_task_access(user_id):
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    target = transaction_lock(User.query.filter_by(id=user_id), User.id)
-    if not target:
-        abort(404)
-    enabled = json_body().get("enabled")
-    if type(enabled) is not bool:
-        return jsonify(error="Укажите, разрешён ли доступ"), 400
-    if target.telegram_id in (ADMIN_TELEGRAM_IDS | task_moderator_ids()):
-        return jsonify(error="Доступ служебных ролей задаётся настройками владельца"), 403
-    write_release_setting(f"task_access:{user_id}", enabled)
-    launch_audit("task_access", {"user_id": user_id, "enabled": enabled})
-    bump_sync(user_ids={user_id}, admin=True)
-    db.session.commit()
-    return jsonify(ok=True)
 
 
 def verify_production_schema():

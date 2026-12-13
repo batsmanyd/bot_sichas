@@ -1,4 +1,4 @@
-name: sichas-demo
+name: sichas-standalone-demo
 services:
   demo:
     build:
