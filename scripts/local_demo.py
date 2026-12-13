@@ -13,7 +13,7 @@ data_directory = Path(os.getenv("SICHAS_DEMO_DATA_DIR", "/demo-data")).resolve()
 database_url = f"sqlite:///{data_directory / 'sichas-demo.db'}"
 if (os.getenv("SICHAS_LOCAL_DEMO") != "1"
         or os.getenv("APP_ENV") != "development"
-        or os.getenv("PUBLIC_URL") != "http://127.0.0.1:8081"
+        or os.getenv("PUBLIC_URL") != "http://127.0.0.1:8091"
         or os.getenv("DATABASE_URL") != database_url
         or any(os.getenv(name) for name in (
             "RAILWAY_ENVIRONMENT", "SECRET_KEY", "SELFIE_ENCRYPTION_KEY",
@@ -23,15 +23,10 @@ if (os.getenv("SICHAS_LOCAL_DEMO") != "1"
     raise SystemExit("Use compose.demo.yaml with its isolated loopback settings.")
 
 ROLES = {
-    "anna": ("900000001", "Анна · участник"),
-    "maxim": ("900000002", "Максим · участник"),
     "customer": ("900000003", "Вера · заказчик"),
     "worker": ("900000004", "Олег · исполнитель"),
-    "organizer": ("900000005", "Ирина · организатор"),
-    "coordinator": ("900000006", "Лев · координатор"),
     "moderator": ("900000007", "Майя · модератор поручений"),
     "admin": ("900000008", "Денис · администратор"),
-    "new": ("900000009", "Новый участник"),
 }
 os.environ["PRIVATE_TASK_TELEGRAM_IDS"] = ",".join(ROLES[role][0] for role in ("customer", "worker"))
 os.environ["TASK_MODERATOR_TELEGRAM_IDS"] = ROLES["moderator"][0]
@@ -52,7 +47,7 @@ from PIL import Image
 import main
 
 app = main.app
-app.config["SESSION_COOKIE_NAME"] = "sichas_demo_session"
+app.config["SESSION_COOKIE_NAME"] = "porucheniya_demo_session"
 db = main.db
 real_utcnow = main.utcnow
 clock_offset = timedelta()
@@ -83,13 +78,6 @@ with app.app_context():
         if role != "new":
             db.session.add(main.UserProfile(user_id=user.id, age=30, gender="female", city="Минск"))
             db.session.add(main.ProfileSelfie(user_id=user.id, image=image, about="Участник локального демо"))
-    organizer = main.User.query.filter_by(telegram_id=ROLES["organizer"][0]).one()
-    coordinator = main.User.query.filter_by(telegram_id=ROLES["coordinator"][0]).one()
-    if not db.session.get(main.VerifiedOrganizer, organizer.id):
-        db.session.add(main.VerifiedOrganizer(user_id=organizer.id, name="Городская команда", active=True))
-        db.session.flush()
-        db.session.add(main.OrganizerCoordinator(organizer_id=organizer.id, user_id=coordinator.id,
-                                                 label="Координатор команды"))
     db.session.commit()
 
 
@@ -127,7 +115,7 @@ def demo_switch():
     nonce = session.setdefault("demo_nonce", secrets.token_urlsafe(24))
     user = main.current_user()
     return render_template_string("""<!doctype html><html lang="ru"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>Сейчас · локальное демо</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Поручения · локальное демо</title>
 <style>body{margin:2rem auto;padding:0 1rem;max-width:36rem;background:#17251b;color:white;font:18px system-ui}
 form{display:grid;gap:.65rem}button,a{font:inherit;color:#17251b;background:#c9f3ce;padding:.7rem;border-radius:.6rem}
 a{display:inline-block;margin-top:1rem}</style>
@@ -160,4 +148,4 @@ def demo_navigation(response):
 if __name__ == "__main__":
     published_by_docker = data_directory == Path("/demo-data")
     app.run(host="0.0.0.0" if published_by_docker else "127.0.0.1",
-            port=8080 if published_by_docker else 8081)
+            port=8080 if published_by_docker else 8091)

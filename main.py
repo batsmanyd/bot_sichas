@@ -44,7 +44,7 @@ APP_VERSION = "1.0.0-rc.1"
 APP_TIMEZONE = ZoneInfo(os.getenv("APP_TIMEZONE", "Europe/Minsk"))
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV in {"production", "prod"} or bool(os.getenv("RAILWAY_ENVIRONMENT"))
-PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8080").rstrip("/")
+PUBLIC_URL = os.getenv("PUBLIC_URL", "http://localhost:8090").rstrip("/")
 BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 CLIENT_ID = os.getenv("TELEGRAM_CLIENT_ID", "").strip()
 CLIENT_SECRET = os.getenv("TELEGRAM_CLIENT_SECRET", "").strip()
@@ -54,8 +54,11 @@ ENABLE_SSE = os.getenv(
     "ENABLE_SSE", "true" if ALLOW_TEST_AUTH and not IS_PRODUCTION else "false"
 ).lower() == "true"
 ADMIN_TELEGRAM_IDS = {value.strip() for value in os.getenv("ADMIN_TELEGRAM_IDS", "").split(",") if value.strip()}
-BOT_USERNAME = os.getenv("BOT_USERNAME", "vmeste_rjadom_bot").strip().lstrip("@")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 EXPECTED_SCHEMA_REVISION = "0012_task_alerts"
+
+if IS_PRODUCTION and (not BOT_USERNAME or BOT_USERNAME.lower() == "vmeste_rjadom_bot"):
+    raise RuntimeError("A separate BOT_USERNAME is required for Porucheniya")
 
 if IS_PRODUCTION:
     missing_configuration = [
@@ -86,7 +89,7 @@ if IS_PRODUCTION:
     if invalid_configuration:
         raise RuntimeError("Invalid production configuration: " + "; ".join(invalid_configuration))
 
-database_url = os.getenv("DATABASE_URL") or f"sqlite:///{os.path.join(BASE_DIR, 'sichas.db')}"
+database_url = os.getenv("DATABASE_URL") or f"sqlite:///{os.path.join(BASE_DIR, 'porucheniya.db')}"
 if database_url.startswith("postgres://"):
     database_url = "postgresql+psycopg://" + database_url[len("postgres://"):]
 elif database_url.startswith("postgresql://"):
@@ -101,8 +104,9 @@ SELFIE_ENCRYPTION_KEY_VERSION = (
 )
 
 app = Flask(__name__, static_folder=None)
+app.config["SESSION_COOKIE_NAME"] = "porucheniya_session"
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.secret_key = hashlib.sha256(f"{secret_seed}|seichas-session".encode()).hexdigest()
+app.secret_key = hashlib.sha256(f"{secret_seed}|porucheniya-standalone-session".encode()).hexdigest()
 selfie_cipher = Fernet(base64.urlsafe_b64encode(
     hashlib.sha256(selfie_key_seed.encode()).digest()
 ))
@@ -1296,8 +1300,6 @@ def presence_reminder_loop():
         time.sleep(60)
         try:
             with app.app_context():
-                process_presence_reminders()
-                process_company_watches()
                 expire_tasks()
                 expire_task_materials()
                 expire_launch_data()
@@ -1333,10 +1335,10 @@ def configure_telegram_bot():
             "allowed_updates": ["message"],
         })
         telegram_api("setMyCommands", {"commands": [
-            {"command": "start", "description": "Открыть приложение «Сейчас»"},
+            {"command": "start", "description": "Открыть приложение «Поручения»"},
         ]})
         telegram_api("setChatMenuButton", {"menu_button": {
-            "type": "web_app", "text": "Открыть «Сейчас»", "web_app": {"url": PUBLIC_URL},
+            "type": "web_app", "text": "Открыть «Поручения»", "web_app": {"url": PUBLIC_URL},
         }})
         telegram_bot_configured = True
     except (requests.RequestException, ValueError):
@@ -1540,7 +1542,7 @@ def health():
 
 @app.get("/api/version")
 def api_version():
-    return jsonify(version=APP_VERSION)
+    return jsonify(version=APP_VERSION, product="porucheniya")
 
 
 @app.get("/api/session")
@@ -1702,95 +1704,8 @@ def user_profile_payload(user):
     }
 
 
-@app.get("/api/profile")
-@login_required
-def get_profile():
-    return jsonify(profile=user_profile_payload(current_user()))
 
 
-@app.post("/api/profile")
-@login_required
-def save_profile():
-    user, data = current_user(), json_body()
-    name = str(data.get("name", "")).strip()[:40]
-    city = str(data.get("city") or "").strip()[:80]
-    try:
-        age = int(data.get("age"))
-    except (TypeError, ValueError):
-        return jsonify(error="Укажите возраст"), 400
-    gender = str(data.get("gender", ""))
-    about = str(data.get("about", "")).strip()[:160]
-    selfie_image = str(data.get("selfie", ""))
-    public_kind = data.get("public_image_kind")
-    public_image = data.get("public_image")
-    real_photo = data.get("real_photo")
-    if len(name) < 2:
-        return jsonify(error="Укажите имя — не короче двух букв"), 400
-    if not 18 <= age <= 100:
-        return jsonify(error="Приложение доступно пользователям от 18 до 100 лет"), 400
-    if gender not in {"male", "female"}:
-        return jsonify(error="Выберите вариант в поле «Пол»"), 400
-    if len(about) < 20:
-        return jsonify(error="Напишите одну короткую фразу о себе — минимум 20 символов"), 400
-    if public_kind not in (None, "neutral", "avatar", "real"):
-        return jsonify(error="Выберите тип публичного изображения"), 400
-    try:
-        if selfie_image:
-            selfie_image = sanitized_photo(selfie_image)
-        if public_image:
-            public_image = sanitized_photo(public_image)
-        if real_photo:
-            real_photo = sanitized_photo(real_photo)
-    except (ValueError, OSError, Image.DecompressionBombError):
-        return jsonify(error="Выберите корректное изображение JPEG, PNG или WebP"), 400
-    if data.get("terms_accepted") is not True:
-        return jsonify(error="Подтвердите правила безопасных встреч"), 400
-    profile = UserProfile.query.filter_by(user_id=user.id).first()
-    selfie = ProfileSelfie.query.filter_by(user_id=user.id).first()
-    if not selfie_image and not selfie:
-        return jsonify(error="Добавьте свежее селфи"), 400
-    media = ProfileMedia.query.filter_by(user_id=user.id).first()
-    if public_kind in ("avatar", "real") and not public_image and not (media and media.public_image):
-        return jsonify(error="Добавьте публичное изображение"), 400
-    if public_kind is not None or real_photo is not None:
-        if not media:
-            media = ProfileMedia(user_id=user.id)
-            db.session.add(media)
-        if public_kind:
-            media.public_kind = public_kind
-        if public_kind == "neutral":
-            media.public_image = None
-        elif public_image:
-            media.public_image = encrypt_selfie(public_image)
-        if real_photo is not None:
-            previous = decrypt_selfie(media.real_photo) if media.real_photo else None
-            if real_photo != previous:
-                media.real_photo = encrypt_selfie(real_photo) if real_photo else None
-                meeting_ids = [row.meeting_id for row in PhotoConsent.query.filter_by(user_id=user.id)]
-                if meeting_ids:
-                    PhotoConsent.query.filter(PhotoConsent.meeting_id.in_(meeting_ids)).delete(synchronize_session=False)
-                    for meeting in Meeting.query.filter(Meeting.id.in_(meeting_ids)):
-                        bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-        bump_sync(feed=True)
-    if not profile:
-        profile = UserProfile(user_id=user.id, age=age, gender=gender, city=city or "Минск")
-        db.session.add(profile)
-    else:
-        profile.age, profile.gender = age, gender
-        if city:
-            profile.city = city
-        profile.terms_accepted_at = utcnow()
-    if not selfie:
-        selfie = ProfileSelfie(user_id=user.id, image=encrypt_selfie(selfie_image),
-                               visibility="hidden", about=about)
-        db.session.add(selfie)
-    else:
-        if selfie_image:
-            selfie.image = encrypt_selfie(selfie_image)
-        selfie.visibility, selfie.about = "hidden", about
-    user.name = name
-    db.session.commit()
-    return jsonify(ok=True, profile=user_profile_payload(user))
 
 
 @app.post("/telegram/webhook")
@@ -1814,7 +1729,7 @@ def telegram_webhook():
                     db.session.commit()
                     telegram_api("sendMessage", {
                         "chat_id": chat_id,
-                        "text": "Вход подтверждён. Вернитесь в установленное приложение «Сейчас».",
+                        "text": "Вход подтверждён. Вернитесь в установленное приложение «Поручения».",
                     })
                 except (ValueError, requests.RequestException):
                     app.logger.warning("Telegram code login failed")
@@ -1822,7 +1737,7 @@ def telegram_webhook():
             try:
                 telegram_api("sendMessage", {
                     "chat_id": chat_id,
-                    "text": "Код не найден или его время истекло. Получите новый код в приложении «Сейчас».",
+                    "text": "Код не найден или его время истекло. Получите новый код в приложении «Поручения».",
                 })
             except requests.RequestException:
                 app.logger.warning("Telegram expired code reply failed")
@@ -1837,7 +1752,7 @@ def telegram_webhook():
             if message_text.startswith("/start"):
                 telegram_api("sendMessage", {
                     "chat_id": chat_id,
-                    "text": "Откройте приложение «Сейчас» кнопкой ниже.",
+                    "text": "Откройте приложение «Поручения» кнопкой ниже.",
                     "reply_markup": {"inline_keyboard": [[{
                         "text": "Открыть приложение", "web_app": {"url": web_app_url},
                     }]]},
@@ -1850,8 +1765,7 @@ def telegram_webhook():
                     telegram_api("sendMessage", {
                         "chat_id": chat_id,
                         "text": (
-                            "Бот не принимает сообщения. Для общения используйте приложение, "
-                            "для жалобы — кнопку «Пожаловаться» внутри встречи или профиля."
+                            "Откройте приложение «Поручения» для работы с заданиями."
                         ),
                     })
                 else:
@@ -2092,248 +2006,14 @@ def delete_account():
     return jsonify(ok=True)
 
 
-@app.get("/api/feed")
-def feed():
-    user = current_user()
-    if not user:
-        return jsonify(items=[], agreed_places=[], guest=True)
-    lat = request.args.get("lat", type=float)
-    lon = request.args.get("lon", type=float)
-    radius = min(max(request.args.get("radius", 3, type=float), 1), 12)
-    category = request.args.get("category", "")
-    time_mode = request.args.get("time", "now")
-    zone = submitted_time_zone(request.args.get("time_zone")) or APP_TIMEZONE
-    now = utcnow()
-    result = []
-    agreed_places = []
-    blocked_ids = set()
-    if user:
-        reconcile_closed_meetings(user)
-        blocked_ids = {b.blocked_id for b in UserBlock.query.filter_by(blocker_id=user.id).all()}
-        blocked_ids |= {b.blocker_id for b in UserBlock.query.filter_by(blocked_id=user.id).all()}
-    proposed_owner_ids = set()
-    if user:
-        proposed_owner_ids = {
-            meeting.owner_id
-            for interest in Interest.query.filter_by(user_id=user.id).all()
-            if (meeting := db.session.get(Meeting, interest.meeting_id))
-            and meeting.description.startswith("Предложение встретиться · ")
-            and normalize_dt(meeting.expires_at) > now
-        }
-
-    if valid_coordinates(lat, lon):
-        presences = Presence.query.filter(Presence.active_until > now).all()
-        for presence in presences:
-            if time_mode in {"hour", "today"}:
-                continue
-            if user and presence.user_id == user.id:
-                continue
-            if presence.user_id in blocked_ids:
-                continue
-            if user_hidden(presence.user_id):
-                continue
-            if category in VALID_CATEGORIES and presence.category != category:
-                continue
-            point = approximate_zone(presence.latitude, presence.longitude)
-            distance = haversine_km(lat, lon, *point)
-            upper, band = distance_band(distance)
-            if distance > radius:
-                continue
-            profile = UserProfile.query.filter_by(user_id=presence.user_id).first()
-            selfie = ProfileSelfie.query.filter_by(user_id=presence.user_id).first()
-            trust = trust_payload(presence.user_id)
-            media = ProfileMedia.query.filter_by(user_id=presence.user_id).first()
-            result.append({
-                "kind": "person", "id": presence.id, "icon": CATEGORY_ICONS[presence.category],
-                "_owner_id": presence.user_id,
-                "name": presence.user.name if user else "Участник рядом", "category": presence.category,
-                "description": "Открыт к общению", "distance_km": upper, "distance_band": band, "zone_radius_m": 1050,
-                "latitude": point[0], "longitude": point[1], "expires_at": normalize_dt(presence.active_until).isoformat(),
-                "age": profile.age if profile else None, "gender": profile.gender if profile else None,
-                "about": selfie.about if selfie else "", "profile_verified": bool(profile and selfie),
-                "interested": presence.user_id in proposed_owner_ids,
-                "trust": trust, "public_image": media_payload(media),
-            })
-
-        meetings = Meeting.query.filter(Meeting.expires_at > now).order_by(Meeting.id.desc()).all()
-        interested_ids = set()
-        if user:
-            interested_ids = {i.meeting_id for i in Interest.query.filter_by(user_id=user.id).all()}
-        for meeting in meetings:
-            if targeted_meeting(meeting):
-                continue
-            if user and meeting.owner_id == user.id:
-                continue
-            if effective_meeting_status(meeting) != "active":
-                continue
-            accepted_count = Interest.query.filter_by(
-                meeting_id=meeting.id, status="accepted"
-            ).count()
-            # A confirmed one-to-one meeting has moved into its private room and
-            # must no longer remain as a public marker for either participant.
-            if meeting.format == "one" and accepted_count:
-                continue
-            # A participant who has already closed this meeting must never see
-            # the old public marker again, even while another participant is
-            # still deciding how to finish it.
-            if user and (
-                chat_closed_for(meeting, user.id)
-                or MeetingEvent.query.filter_by(
-                    meeting_id=meeting.id, user_id=user.id, kind="complete"
-                ).first()
-            ):
-                continue
-            starts_at = normalize_dt(meeting.starts_at)
-            is_now = starts_at <= now + timedelta(minutes=5)
-            if time_mode == "now" and not is_now:
-                continue
-            if time_mode == "hour" and (is_now or starts_at > now + timedelta(minutes=60)):
-                continue
-            if time_mode == "today" and not now + timedelta(minutes=60) < starts_at < end_of_app_day(now, zone):
-                continue
-            if meeting.category == "help" and meeting.description not in SAFE_HELP_GOALS and (
-                meeting.description != "Предложение встретиться · Помочь друг другу"
-            ):
-                continue
-            if meeting.owner_id in blocked_ids:
-                continue
-            if user_hidden(meeting.owner_id):
-                continue
-            if category in VALID_CATEGORIES and meeting.category != category:
-                continue
-            point = approximate_zone(meeting.latitude, meeting.longitude)
-            distance = haversine_km(lat, lon, *point)
-            upper, band = distance_band(distance)
-            if distance > radius:
-                continue
-            profile = UserProfile.query.filter_by(user_id=meeting.owner_id).first()
-            selfie = ProfileSelfie.query.filter_by(user_id=meeting.owner_id).first()
-            trust = trust_payload(meeting.owner_id)
-            media = ProfileMedia.query.filter_by(user_id=meeting.owner_id).first()
-            result.append({
-                "kind": "meeting", "id": meeting.id, "icon": CATEGORY_ICONS[meeting.category],
-                "_owner_id": meeting.owner_id,
-                "name": meeting.owner.name if user else "Открытая встреча", "category": meeting.category,
-                "description": meeting.description, "format": meeting.format, "distance_km": upper, "distance_band": band, "zone_radius_m": 1050,
-                "latitude": point[0], "longitude": point[1], "mine": bool(user and meeting.owner_id == user.id),
-                "interested": meeting.id in interested_ids, "expires_at": normalize_dt(meeting.expires_at).isoformat(),
-                "starts_at": starts_at.isoformat(), "time_mode": "now" if is_now else ("hour" if starts_at <= now + timedelta(hours=1) else "today"),
-                "starts_in_minutes": max(0, round((starts_at - now).total_seconds() / 60)),
-                "age": profile.age if profile else None, "gender": profile.gender if profile else None,
-                "about": selfie.about if selfie else "", "profile_verified": bool(profile and selfie),
-                "trust": trust, "public_image": media_payload(media),
-            })
-    if user:
-        for meeting in Meeting.query.filter(Meeting.expires_at > now).all():
-            if not meeting_member(meeting, user) or not meeting_contact_allowed(meeting, user.id):
-                continue
-            state = MeetingState.query.filter_by(meeting_id=meeting.id).first()
-            if state and state.status != "active":
-                continue
-            confirmed = MeetingPlace.query.filter_by(
-                meeting_id=meeting.id, confirmed=1
-            ).order_by(MeetingPlace.id.desc()).first()
-            if not confirmed or not agreed_public_place(meeting, confirmed):
-                continue
-            location = MeetingPlaceLocation.query.filter_by(place_id=confirmed.id).first()
-            if not location:
-                continue
-            agreed_places.append({
-                "meeting_id": meeting.id,
-                "title": confirmed.title,
-                "description": meeting.description,
-                "latitude": location.latitude,
-                "longitude": location.longitude,
-            })
-
-    unique_people = {}
-    for item in result:
-        owner_id = item.pop("_owner_id")
-        previous = unique_people.get(owner_id)
-        if (previous is None
-                or (item["kind"] == "meeting" and previous["kind"] == "person")
-                or (item["kind"] == previous["kind"] == "meeting" and item["id"] > previous["id"])):
-            unique_people[owner_id] = item
-    result = list(unique_people.values())
-    result.sort(key=lambda item: item["distance_km"])
-    return jsonify(items=result, agreed_places=agreed_places)
 
 
-@app.post("/api/location")
-@login_required
-def location():
-    user = current_user()
-    data = json_body()
-    if not valid_coordinates(data.get("latitude"), data.get("longitude")):
-        return jsonify(error="Некорректная геолокация"), 400
-    user.latitude, user.longitude = float(data["latitude"]), float(data["longitude"])
-    bump_sync(feed=True, user_ids={user.id})
-    db.session.commit()
-    return jsonify(ok=True)
 
 
-@app.post("/api/presence")
-@login_required
-@profile_required
-def set_presence():
-    user = current_user()
-    data = json_body()
-    category = data.get("category")
-    if category not in VALID_CATEGORIES:
-        return jsonify(error="Выберите занятие"), 400
-    lat = data.get("latitude", user.latitude)
-    lon = data.get("longitude", user.longitude)
-    if not valid_coordinates(lat, lon):
-        return jsonify(error="Разрешите геолокацию, чтобы стать видимым рядом"), 400
-    presence = Presence.query.filter_by(user_id=user.id).first() or Presence(user_id=user.id)
-    presence.category, presence.latitude, presence.longitude = category, float(lat), float(lon)
-    # The status stays active until the user explicitly switches it off.
-    # A distant date keeps the existing indexed feed query and old rows compatible.
-    presence.active_until = utcnow() + timedelta(days=3650)
-    presence.updated_at = utcnow()
-    user.latitude, user.longitude = float(lat), float(lon)
-    db.session.add(presence)
-    bump_sync(feed=True, user_ids={user.id})
-    db.session.commit()
-    return jsonify(ok=True, active_until=None,
-                   reminder_due_at=(normalize_dt(presence.updated_at) + timedelta(hours=1)).isoformat())
 
 
-@app.delete("/api/presence")
-@login_required
-def stop_presence():
-    user = current_user()
-    Presence.query.filter_by(user_id=user.id).delete()
-    bump_sync(feed=True, user_ids={user.id})
-    db.session.commit()
-    return jsonify(ok=True)
 
 
-@app.get("/api/presence")
-@login_required
-def get_presence():
-    user = current_user()
-    presence = Presence.query.filter_by(user_id=user.id).first()
-    if presence and normalize_dt(presence.active_until) > utcnow():
-        accepted_rows = []
-        for interest in Interest.query.filter_by(status="accepted").all():
-            meeting = db.session.get(Meeting, interest.meeting_id)
-            if meeting and effective_meeting_status(meeting) == "active" and (
-                meeting.owner_id == user.id or interest.user_id == user.id
-            ):
-                accepted_rows.append(interest)
-        if accepted_rows and normalize_dt(presence.updated_at) <= max(
-            normalize_dt(row.created_at) for row in accepted_rows
-        ):
-            presence.active_until = utcnow()
-            db.session.commit()
-    active = bool(presence and normalize_dt(presence.active_until) > utcnow())
-    return jsonify(active=active, category=presence.category if active else None,
-                   active_until=None,
-                   reminder_due_at=(normalize_dt(presence.updated_at) + timedelta(hours=1)).isoformat()
-                   if active else None,
-                   latitude=presence.latitude if active else None,
-                   longitude=presence.longitude if active else None)
 
 
 @app.get("/api/notifications")
@@ -2402,85 +2082,6 @@ def read_notifications():
     return jsonify(ok=True)
 
 
-@app.post("/api/meetings")
-@login_required
-@profile_required
-def create_meeting():
-    user = current_user()
-    data = json_body()
-    operation_id = request_operation_id()
-    if operation_id == "":
-        return jsonify(error="Некорректный Operation ID", code="INVALID_OPERATION_ID"), 400
-    if replay := replay_operation(user, operation_id):
-        return replay
-    category = data.get("category")
-    description = str(data.get("description", "")).strip()[:180]
-    meeting_format = data.get("format", "one")
-    time_mode = data.get("time_mode", "now")
-    try:
-        starts_in_minutes = int(data.get("starts_in_minutes", 0 if time_mode == "now" else 30))
-    except (TypeError, ValueError):
-        return jsonify(error="Некорректное время встречи"), 400
-    lat, lon = data.get("latitude", user.latitude), data.get("longitude", user.longitude)
-    if category not in VALID_CATEGORIES or not description:
-        return jsonify(error="Выберите занятие и цель встречи"), 400
-    if category == "help" and description not in SAFE_HELP_GOALS:
-        return jsonify(error="Выберите дистанционную помощь или помощь в публичном месте"), 400
-    if meeting_format not in {"one", "group"}:
-        return jsonify(error="Некорректный формат встречи"), 400
-    if time_mode not in {"now", "hour", "today"}:
-        return jsonify(error="Некорректное время встречи"), 400
-    zone = submitted_time_zone(data.get("time_zone"))
-    if zone is None:
-        return jsonify(error="Некорректный часовой пояс"), 400
-    now = utcnow()
-    starts_at = now + timedelta(minutes=starts_in_minutes) if 0 <= starts_in_minutes <= 1440 else None
-    if not starts_at or (starts_in_minutes and starts_at >= end_of_app_day(now, zone)):
-        return jsonify(error="Выберите время до конца текущего дня"), 400
-    if time_mode == "hour" and starts_in_minutes not in {15, 30, 45, 60}:
-        return jsonify(error="Выберите время в пределах часа"), 400
-    if time_mode == "now" and starts_in_minutes != 0:
-        return jsonify(error="Для встречи прямо сейчас время должно быть нулевым"), 400
-    if time_mode != "now" and starts_in_minutes == 0:
-        return jsonify(error="Выберите время встречи"), 400
-    if not valid_coordinates(lat, lon):
-        return jsonify(error="Разрешите геолокацию для создания встречи"), 400
-    lock_user_actions({user.id})
-    if replay := replay_operation(user, operation_id):
-        return replay
-    if active_confirmed_meeting_ids(user.id):
-        return jsonify(
-            error="Сначала завершите текущую подтверждённую встречу",
-            code="ACTIVE_MEETING_CONFLICT",
-        ), 409
-    active_owned = Meeting.query.filter(Meeting.owner_id == user.id, Meeting.expires_at > utcnow()).all()
-    for previous in active_owned:
-        if Interest.query.filter_by(meeting_id=previous.id, status="accepted").first():
-            return jsonify(error="Сначала завершите или отмените текущую подтверждённую встречу"), 409
-    for previous in active_owned:
-        previous.expires_at = utcnow()
-        Interest.query.filter_by(meeting_id=previous.id, status="pending").update(
-            {"status": "rejected"}, synchronize_session=False
-        )
-        previous_state = MeetingState.query.filter_by(meeting_id=previous.id).first()
-        if previous_state:
-            previous_state.status = "cancelled"
-    if not consume_action(user.id, "meeting", 5, 3600):
-        db.session.rollback()
-        return jsonify(error="Слишком много встреч за час. Попробуйте позже"), 429
-    meeting = Meeting(
-        owner_id=user.id, category=category, description=description, format=meeting_format,
-        latitude=float(lat), longitude=float(lon), starts_at=starts_at,
-        expires_at=starts_at + timedelta(minutes=60),
-    )
-    user.latitude, user.longitude = float(lat), float(lon)
-    db.session.add(meeting)
-    db.session.flush()
-    payload = {"ok": True, "id": meeting.id}
-    bump_sync(feed=True, user_ids={user.id}, meeting_ids={meeting.id})
-    remember_operation(user, operation_id, payload, 201)
-    db.session.commit()
-    return jsonify(payload), 201
 
 
 def past_meeting_membership(user_id, old_meeting_id):
@@ -2491,23 +2092,6 @@ def past_meeting_membership(user_id, old_meeting_id):
     return members if user_id in members else set()
 
 
-@app.get("/api/meetings/previous-contacts")
-@login_required
-def previous_meeting_contacts():
-    user = current_user()
-    participations = db.session.query(Interest.meeting_id).filter_by(user_id=user.id, status="accepted")
-    meetings = Meeting.query.join(MeetingState).filter(
-        MeetingState.status == "completed",
-        (Meeting.owner_id == user.id) | Meeting.id.in_(participations)
-    ).order_by(Meeting.starts_at.desc()).limit(30)
-    contacts = {}
-    for meeting in meetings:
-        for peer_id in past_meeting_membership(user.id, meeting.id) - {user.id}:
-            if peer_id not in contacts and meeting_peer_available(user.id, peer_id):
-                peer = db.session.get(User, peer_id)
-                if peer:
-                    contacts[peer_id] = {"user_id": peer.id, "name": peer.name, "meeting_id": meeting.id}
-    return jsonify(items=list(contacts.values()))
 
 
 def meeting_peer_available(user_id, peer_id):
@@ -2523,120 +2107,14 @@ def meeting_contact_allowed(meeting, user_id, members=None):
                                             for peer_id in members - {user_id})
 
 
-@app.post("/api/meetings/<int:meeting_id>/repeat")
-@login_required
-@profile_required
-def repeat_meeting(meeting_id):
-    user = current_user()
-    peer_id = json_body().get("user_id")
-    if type(peer_id) is not int or peer_id == user.id or peer_id not in past_meeting_membership(user.id, meeting_id):
-        abort(404)
-    if not meeting_peer_available(user.id, peer_id):
-        return jsonify(error="Повторное приглашение недоступно"), 403
-    transaction_lock(User.query.filter_by(id=user.id), User.id)
-    label = "Повторная встреча · предложение"
-    existing = Interest.query.join(Meeting).filter(
-        Interest.user_id == user.id, Meeting.owner_id == peer_id,
-        Meeting.description == label, Meeting.expires_at > utcnow()
-    ).first()
-    if existing:
-        return jsonify(ok=True, meeting_id=existing.meeting_id)
-    if not consume_action(user.id, "repeat_meeting", 3, 3600):
-        return jsonify(error="Слишком много приглашений за час"), 429
-    now = utcnow()
-    meeting = Meeting(owner_id=peer_id, category="talk", description=label, format="one",
-                      latitude=0, longitude=0, starts_at=now, expires_at=now+timedelta(hours=1))
-    db.session.add(meeting)
-    db.session.flush()
-    db.session.add(Interest(meeting_id=meeting.id, user_id=user.id))
-    bump_sync(user_ids={peer_id, user.id}, meeting_ids={meeting.id}, notification_ids={peer_id})
-    db.session.commit()
-    emit_realtime({peer_id, user.id}, "interest", meeting.id)
-    notify_user(peer_id, "Вас приглашают на повторную встречу", kind="repeat_meeting",
-                dedupe_key=f"repeat:{meeting.id}")
-    return jsonify(ok=True, meeting_id=meeting.id), 201
 
 
 def targeted_meeting(meeting):
     return meeting.description.startswith(("Предложение встретиться · ", "Повторная встреча · "))
 
 
-@app.post("/api/presences/<int:presence_id>/interest")
-@login_required
-@profile_required
-def propose_meeting_to_presence(presence_id):
-    user = current_user()
-    presence = db.get_or_404(Presence, presence_id)
-    if normalize_dt(presence.active_until) <= utcnow():
-        return jsonify(error="Этот человек уже не открыт для встречи"), 409
-    if presence.user_id == user.id:
-        return jsonify(error="Это ваш статус"), 400
-    if (UserBlock.query.filter_by(blocker_id=user.id, blocked_id=presence.user_id).first() or
-            UserBlock.query.filter_by(blocker_id=presence.user_id, blocked_id=user.id).first()):
-        return jsonify(error="Предложение этому человеку недоступно"), 403
-    if not consume_action(user.id, "interest", 12, 3600):
-        return jsonify(error="Слишком много откликов за час. Попробуйте позже"), 429
-    description = f"Предложение встретиться · {CATEGORY_MEETING_TITLES[presence.category]}"
-    existing = (Interest.query.join(Meeting, Interest.meeting_id == Meeting.id)
-                .filter(Interest.user_id == user.id,
-                        Meeting.owner_id == presence.user_id,
-                        Meeting.description == description,
-                        Meeting.expires_at > utcnow()).first())
-    if existing:
-        return jsonify(ok=True, meeting_id=existing.meeting_id, already_sent=True)
-    meeting = Meeting(
-        owner_id=presence.user_id, category=presence.category, description=description,
-        format="one", latitude=presence.latitude, longitude=presence.longitude,
-        starts_at=utcnow(), expires_at=min(normalize_dt(presence.active_until), utcnow() + timedelta(minutes=60)),
-    )
-    db.session.add(meeting)
-    db.session.flush()
-    db.session.add(Interest(meeting_id=meeting.id, user_id=user.id))
-    bump_sync(user_ids={presence.user_id, user.id}, meeting_ids={meeting.id},
-              notification_ids={presence.user_id})
-    db.session.commit()
-    emit_realtime({presence.user_id, user.id}, "interest", meeting.id)
-    notify_user(
-        presence.user_id,
-        f"{user.name} предлагает встретиться: {CATEGORY_MEETING_TITLES[presence.category]}",
-    )
-    return jsonify(ok=True, meeting_id=meeting.id, already_sent=False), 201
 
 
-@app.post("/api/meetings/<int:meeting_id>/interest")
-@login_required
-@profile_required
-def express_interest(meeting_id):
-    user = current_user()
-    meeting = db.get_or_404(Meeting, meeting_id)
-    if targeted_meeting(meeting):
-        abort(404)
-    if normalize_dt(meeting.expires_at) <= utcnow():
-        return jsonify(error="Эта встреча уже завершена"), 409
-    if not consume_action(user.id, "interest", 12, 3600):
-        return jsonify(error="Слишком много откликов за час. Попробуйте позже"), 429
-    if meeting.owner_id == user.id:
-        return jsonify(error="Это ваша встреча"), 400
-    if (UserBlock.query.filter_by(blocker_id=user.id, blocked_id=meeting.owner_id).first() or
-            UserBlock.query.filter_by(blocker_id=meeting.owner_id, blocked_id=user.id).first()):
-        return jsonify(error="Отклик на эту встречу недоступен"), 403
-    accepted_count = Interest.query.filter_by(meeting_id=meeting.id, status="accepted").count()
-    if meeting.format == "one" and accepted_count:
-        return jsonify(error="У этой встречи уже есть подтверждённый участник"), 409
-    if meeting.format == "group" and accepted_count >= 5:
-        return jsonify(error="Группа уже набрана"), 409
-    interest = Interest.query.filter_by(meeting_id=meeting.id, user_id=user.id).first()
-    if not interest:
-        db.session.add(Interest(meeting_id=meeting.id, user_id=user.id))
-        bump_sync(user_ids={meeting.owner_id, user.id}, meeting_ids={meeting.id},
-                  notification_ids={meeting.owner_id})
-        db.session.commit()
-        emit_realtime({meeting.owner_id, user.id}, "interest", meeting.id)
-        notify_user(
-            meeting.owner_id,
-            f"Новый отклик на встречу «{meeting.description}» от {user.name}",
-        )
-    return jsonify(ok=True)
 
 
 def interest_payload(interest, viewer):
@@ -2707,137 +2185,8 @@ def meeting_list_summary(meeting, viewer):
     }
 
 
-@app.get("/api/interests")
-@login_required
-def list_interests():
-    user = current_user()
-    reconcile_closed_meetings(user)
-    now = utcnow()
-    chat_cleanup_needed = False
-    all_meetings = Meeting.query.order_by(Meeting.id.desc()).all()
-    owned_meetings = []
-    for meeting in all_meetings:
-        chat_cleanup_needed = purge_chat_if_ready(meeting) or chat_cleanup_needed
-        if meeting.owner_id != user.id or effective_meeting_status(meeting) == "cancelled":
-            continue
-        if chat_closed_for(meeting, user.id):
-            continue
-        has_accepted = Interest.query.filter_by(
-            meeting_id=meeting.id, status="accepted"
-        ).first() is not None
-        if normalize_dt(meeting.expires_at) > now or has_accepted:
-            owned_meetings.append(meeting)
-    owned_meeting_ids = [row.id for row in owned_meetings]
-    incoming = []
-    if owned_meeting_ids:
-        for interest in Interest.query.filter(Interest.meeting_id.in_(owned_meeting_ids)).all():
-            meeting = db.session.get(Meeting, interest.meeting_id)
-            chat_cleanup_needed = purge_chat_if_ready(meeting) or chat_cleanup_needed
-            if not chat_closed_for(meeting, user.id) and (
-                    interest.status == "accepted" or normalize_dt(meeting.expires_at) > now):
-                incoming.append(interest)
-    outgoing = []
-    for interest in Interest.query.filter_by(user_id=user.id).all():
-        meeting = db.session.get(Meeting, interest.meeting_id)
-        if meeting:
-            chat_cleanup_needed = purge_chat_if_ready(meeting) or chat_cleanup_needed
-        if not meeting or effective_meeting_status(meeting) == "cancelled":
-            continue
-        if chat_closed_for(meeting, user.id):
-            continue
-        if interest.status == "accepted" or normalize_dt(meeting.expires_at) > now:
-            outgoing.append(interest)
-    if chat_cleanup_needed:
-        db.session.commit()
-    return jsonify(
-        owned=[{
-            "meeting_id": meeting.id,
-            "description": meeting.description,
-            "category": meeting.category,
-            "format": meeting.format,
-            "status": "owned",
-            "accepted_count": Interest.query.filter_by(
-                meeting_id=meeting.id, status="accepted"
-            ).count(),
-            "pending_count": Interest.query.filter_by(
-                meeting_id=meeting.id, status="pending"
-            ).count(),
-            **meeting_list_summary(meeting, user),
-        } for meeting in owned_meetings],
-        incoming=[interest_payload(item, user) for item in incoming],
-        outgoing=[interest_payload(item, user) for item in outgoing],
-    )
 
 
-@app.post("/api/interests/<int:interest_id>/decision")
-@login_required
-def decide_interest(interest_id):
-    user = current_user()
-    operation_id = request_operation_id()
-    if operation_id == "":
-        return jsonify(error="Некорректный Operation ID", code="INVALID_OPERATION_ID"), 400
-    if replay := replay_operation(user, operation_id):
-        return replay
-    interest = Interest.query.filter_by(id=interest_id).with_for_update().first()
-    if not interest:
-        abort(404)
-    meeting = Meeting.query.filter_by(id=interest.meeting_id).with_for_update().first()
-    if meeting.owner_id != user.id:
-        return jsonify(error="Решение принимает создатель встречи"), 403
-    lock_user_actions({meeting.owner_id, interest.user_id})
-    if replay := replay_operation(user, operation_id):
-        return replay
-    if interest.status != "pending":
-        return jsonify(error="По этому отклику решение уже принято"), 409
-    decision = json_body().get("decision")
-    if decision not in {"accepted", "rejected"}:
-        return jsonify(error="Выберите принять или отклонить"), 400
-    if normalize_dt(meeting.expires_at) <= utcnow() or effective_meeting_status(meeting) != "active":
-        return jsonify(error="Встреча уже недоступна", code="MEETING_NOT_ACTIVE"), 409
-    if decision == "accepted":
-        if not meeting_peer_available(meeting.owner_id, interest.user_id):
-            return jsonify(error="Участие больше недоступно"), 403
-        conflicting_users = [
-            member_id for member_id in (meeting.owner_id, interest.user_id)
-            if active_confirmed_meeting_ids(member_id, exclude_meeting_id=meeting.id)
-        ]
-        if conflicting_users:
-            return jsonify(
-                error="Участник уже находится в другой активной встрече",
-                code="ACTIVE_MEETING_CONFLICT",
-            ), 409
-        accepted_count = Interest.query.filter_by(meeting_id=meeting.id, status="accepted").count()
-        if meeting.format == "one" and accepted_count:
-            return jsonify(error="Личная встреча уже занята", code="MEETING_CAPACITY_REACHED"), 409
-        if meeting.format == "group" and accepted_count >= 5:
-            return jsonify(error="Группа уже набрана", code="MEETING_CAPACITY_REACHED"), 409
-    interest.status = decision
-    if decision == "accepted" and meeting.format == "one":
-        (Interest.query.filter_by(meeting_id=meeting.id, status="pending")
-         .filter(Interest.id != interest.id).update({"status": "rejected"}, synchronize_session=False))
-    if decision == "accepted":
-        clear_meeting_consents(meeting.id)
-        state = MeetingState.query.filter_by(meeting_id=meeting.id).first()
-        if not state:
-            db.session.add(MeetingState(meeting_id=meeting.id, status="active"))
-        member_ids = {meeting.owner_id, interest.user_id}
-        Presence.query.filter(Presence.user_id.in_(member_ids)).update(
-            {"active_until": utcnow()}, synchronize_session=False
-        )
-    db.session.flush()
-    payload = {"ok": True, "interest": interest_payload(interest, user)}
-    bump_sync(feed=decision == "accepted",
-              user_ids={meeting.owner_id, interest.user_id}, meeting_ids={meeting.id},
-              notification_ids={interest.user_id})
-    remember_operation(user, operation_id, payload, 200)
-    db.session.commit()
-    emit_realtime({meeting.owner_id, interest.user_id}, f"interest_{decision}", meeting.id)
-    result_text = "принят" if decision == "accepted" else "отклонён"
-    notify_user(
-        interest.user_id,
-        f"Ваш отклик на встречу «{meeting.description}» {result_text}",
-    )
-    return jsonify(payload)
 
 
 def meeting_member(meeting, user):
@@ -2983,54 +2332,10 @@ def room_payload(meeting, user):
             "mutual_photo_used": any(p["photo_visibility"] == "mutual" for p in participant_payload)}
 
 
-@app.get("/api/meetings/<int:meeting_id>/room")
-@login_required
-def get_meeting_room(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    return error or jsonify(room_payload(meeting, current_user()))
 
 
-@app.post("/api/meetings/<int:meeting_id>/photo-consent")
-@login_required
-def consent_to_photo(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    user = current_user()
-    Meeting.query.filter_by(id=meeting.id).with_for_update().one()
-    media = ProfileMedia.query.filter_by(user_id=user.id).first()
-    if len(accepted_user_ids(meeting)) < 2 or not media or not media.real_photo:
-        return jsonify(error="Добавьте отдельное фото и дождитесь принятия отклика"), 409
-    consent = PhotoConsent.query.filter_by(meeting_id=meeting.id, user_id=user.id).first()
-    if not consent:
-        db.session.add(PhotoConsent(meeting_id=meeting.id, user_id=user.id))
-        bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-        db.session.commit()
-        emit_meeting(meeting, "photo_consent")
-    return jsonify(ok=True, room=room_payload(meeting, user))
 
 
-@app.post("/api/v2/meetings/<int:meeting_id>/confirm")
-@login_required
-def confirm_meeting(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    meeting = Meeting.query.filter_by(id=meeting_id).with_for_update().one()
-    members = accepted_user_ids(meeting)
-    if len(members) < 2 or effective_meeting_status(meeting) != "active":
-        return jsonify(error="Нет активной встречи с подтверждённым участником"), 409
-    user = current_user()
-    if not MeetingConfirmation.query.filter_by(meeting_id=meeting.id, user_id=user.id).first():
-        db.session.add(MeetingConfirmation(meeting_id=meeting.id, user_id=user.id))
-        bump_sync(user_ids=members, meeting_ids={meeting.id})
-        db.session.commit()
-        emit_meeting(meeting)
-    return jsonify(ok=True, room=room_payload(meeting, user))
 
 
 def agreed_public_place(meeting, place):
@@ -3044,141 +2349,10 @@ def place_is_public(title):
     return not re.search(private, title.casefold())
 
 
-@app.post("/api/meetings/<int:meeting_id>/places")
-@login_required
-def propose_place(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    title = str(json_body().get("title", "")).strip()[:120]
-    if len(title) < 2:
-        return jsonify(error="Укажите место встречи"), 400
-    if not place_is_public(title):
-        return jsonify(error="Выберите публичное место встречи"), 400
-    latitude = json_body().get("latitude")
-    longitude = json_body().get("longitude")
-    has_coordinates = latitude is not None or longitude is not None
-    if has_coordinates and not valid_coordinates(latitude, longitude):
-        return jsonify(error="Некорректная точка на карте"), 400
-    existing_place = None
-    for candidate in MeetingPlace.query.filter_by(meeting_id=meeting.id).all():
-        candidate_location = MeetingPlaceLocation.query.filter_by(place_id=candidate.id).first()
-        same_title = candidate.title.strip().casefold() == title.casefold()
-        same_point = bool(
-            has_coordinates and candidate_location
-            and haversine_km(
-                float(latitude), float(longitude),
-                candidate_location.latitude, candidate_location.longitude,
-            ) <= 0.03
-        )
-        if same_title or same_point:
-            existing_place = candidate
-            break
-    if existing_place:
-        if not PlaceVote.query.filter_by(
-            place_id=existing_place.id, user_id=current_user().id
-        ).first():
-            db.session.add(PlaceVote(
-                place_id=existing_place.id, user_id=current_user().id
-            ))
-            bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-            db.session.commit()
-            maybe_confirm_place(meeting, existing_place)
-            emit_meeting(meeting, "place_vote")
-        return jsonify(
-            ok=True, already_exists=True,
-            room=room_payload(meeting, current_user()),
-        )
-
-    place = MeetingPlace(meeting_id=meeting.id, user_id=current_user().id, title=title)
-    db.session.add(place)
-    db.session.flush()
-    if has_coordinates:
-        db.session.add(MeetingPlaceLocation(
-            place_id=place.id, latitude=float(latitude), longitude=float(longitude), source="map",
-        ))
-    db.session.add(PlaceVote(place_id=place.id, user_id=current_user().id))
-    bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-    db.session.commit()
-    emit_meeting(meeting, "place_proposed")
-    maybe_confirm_place(meeting, place)
-    return jsonify(ok=True, room=room_payload(meeting, current_user())), 201
 
 
-@app.post("/api/geocode/reverse")
-@login_required
-def reverse_geocode():
-    global last_geocode_request_at
-    data = json_body()
-    if not valid_coordinates(data.get("latitude"), data.get("longitude")):
-        return jsonify(error="Некорректная точка на карте"), 400
-    if not consume_action(current_user().id, "geocode", 30, 3600):
-        return jsonify(error="Слишком много запросов к карте. Попробуйте позже"), 429
-    latitude, longitude = float(data["latitude"]), float(data["longitude"])
-    coordinate_key = f"{latitude:.5f},{longitude:.5f}"
-    cached = GeocodeCache.query.filter_by(coordinate_key=coordinate_key).first()
-    if cached:
-        return jsonify(title=cached.title, latitude=latitude, longitude=longitude)
-    title = "Точка на карте"
-    try:
-        with GEOCODE_LOCK:
-            wait_seconds = 1.05 - (time.monotonic() - last_geocode_request_at)
-            if wait_seconds > 0:
-                time.sleep(wait_seconds)
-            response = requests.get(
-                "https://nominatim.openstreetmap.org/reverse",
-                params={"lat": latitude, "lon": longitude, "format": "jsonv2", "accept-language": "ru"},
-                headers={"User-Agent": f"Sichas-Minsk/0.15 ({PUBLIC_URL}; dudicoffnet@gmail.com)"},
-                timeout=6,
-            )
-            last_geocode_request_at = time.monotonic()
-        response.raise_for_status()
-        payload = response.json()
-        address = payload.get("address") or {}
-        title = (
-            payload.get("name")
-            or address.get("amenity")
-            or address.get("shop")
-            or address.get("leisure")
-            or address.get("road")
-            or payload.get("display_name")
-            or title
-        )
-        if title == address.get("road"):
-            house_number = address.get("house_number")
-            title = f"{title}, {house_number}" if house_number else title
-    except (requests.RequestException, ValueError):
-        app.logger.warning("Reverse geocoding failed")
-    title = str(title).strip()[:120] or "Точка на карте"
-    db.session.add(GeocodeCache(coordinate_key=coordinate_key, title=title))
-    db.session.commit()
-    return jsonify(title=title, latitude=latitude, longitude=longitude)
 
 
-@app.post("/api/places/<int:place_id>/vote")
-@login_required
-def vote_place(place_id):
-    place = db.get_or_404(MeetingPlace, place_id)
-    meeting, error = meeting_room_or_error(place.meeting_id)
-    if error:
-        return error
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    vote = PlaceVote.query.filter_by(place_id=place.id, user_id=current_user().id).first()
-    if vote:
-        if place.confirmed:
-            return jsonify(error="Место уже согласовано всеми участниками"), 409
-        db.session.delete(vote)
-    else:
-        db.session.add(PlaceVote(place_id=place.id, user_id=current_user().id))
-    bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-    db.session.commit()
-    if not vote:
-        maybe_confirm_place(meeting, place)
-    emit_meeting(meeting, "place_vote")
-    return jsonify(ok=True, room=room_payload(meeting, current_user()))
 
 
 def maybe_confirm_place(meeting, place, force=False):
@@ -3197,60 +2371,8 @@ def maybe_confirm_place(meeting, place, force=False):
     return True
 
 
-@app.post("/api/places/<int:place_id>/confirm")
-@login_required
-def confirm_place(place_id):
-    place = db.get_or_404(MeetingPlace, place_id)
-    meeting = db.session.get(Meeting, place.meeting_id)
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    if meeting.owner_id != current_user().id:
-        return jsonify(error="Место подтверждает создатель встречи"), 403
-    if MeetingPlaceLocation.query.filter_by(place_id=place.id).first() and not agreed_public_place(meeting, place):
-        return jsonify(error="Точку на карте должны согласовать все участники"), 409
-    maybe_confirm_place(meeting, place, force=True)
-    emit_meeting(meeting, "place_confirmed")
-    return jsonify(ok=True, room=room_payload(meeting, current_user()))
 
 
-@app.post("/api/meetings/<int:meeting_id>/messages")
-@login_required
-@profile_required
-def send_message(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    if not meeting_contact_allowed(meeting, current_user().id):
-        return jsonify(error="Общение в этой встрече ограничено"), 403
-    if len(accepted_user_ids(meeting)) < 2:
-        return jsonify(error="Чат откроется после принятия отклика"), 409
-    if effective_meeting_status(meeting) != "active" or MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, user_id=current_user().id, kind="complete"
-    ).first():
-        return jsonify(error="Эта переписка уже закрыта"), 409
-    text = str(json_body().get("text", "")).strip()[:500]
-    if not text:
-        return jsonify(error="Напишите сообщение"), 400
-    user = current_user()
-    operation_id = request_operation_id()
-    if operation_id == "":
-        return jsonify(error="Некорректный Operation ID", code="INVALID_OPERATION_ID"), 400
-    if replay := replay_operation(user, operation_id):
-        return replay
-    lock_user_actions({user.id})
-    if replay := replay_operation(user, operation_id):
-        return replay
-    if not consume_action(user.id, "message", 12, 60):
-        return jsonify(error="Слишком много сообщений. Подождите минуту"), 429
-    message = ChatMessage(meeting_id=meeting.id, user_id=user.id, text=text)
-    db.session.add(message)
-    db.session.flush()
-    payload = {"ok": True, "message_id": message.id, "room": room_payload(meeting, user)}
-    bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-    remember_operation(user, operation_id, {"ok": True, "message_id": message.id, "_room_meeting_id": meeting.id}, 201)
-    db.session.commit()
-    emit_meeting(meeting, "chat_message")
-    return jsonify(payload), 201
 
 
 def state_for(meeting):
@@ -3270,370 +2392,16 @@ def emit_meeting(meeting, kind="meeting_changed"):
     emit_realtime(accepted_user_ids(meeting), kind, meeting.id)
 
 
-@app.post("/api/meetings/<int:meeting_id>/lifecycle")
-@login_required
-def meeting_lifecycle(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    user, data = current_user(), json_body()
-    action = data.get("action")
-    if action not in {
-        "late", "cancel", "complete", "no_show", "dispute_no_show", "leave",
-        "not_happened", "reschedule",
-    }:
-        return jsonify(error="Неизвестное действие"), 400
-    state = state_for(meeting)
-    if state.status == "completed" and not completed_by_all(meeting):
-        state.status = "active"
-        db.session.commit()
-    if state.status != "active":
-        return jsonify(error="Встреча уже завершена или отменена"), 409
-    target_id = data.get("target_user_id")
-    if action in {"cancel", "reschedule"} and meeting.owner_id != user.id:
-        return jsonify(error="Это действие доступно создателю встречи"), 403
-    if action == "not_happened" and meeting.format == "group" and meeting.owner_id != user.id:
-        return jsonify(error="Групповую встречу закрывает создатель"), 403
-    if action == "leave":
-        if meeting.owner_id == user.id:
-            return jsonify(error="Создатель может отменить встречу"), 400
-        interest = Interest.query.filter_by(
-            meeting_id=meeting.id, user_id=user.id, status="accepted"
-        ).first()
-        if not interest:
-            return jsonify(error="Вы уже не участвуете в этой встрече"), 409
-        interest.status = "rejected"
-        clear_meeting_consents(meeting.id)
-        db.session.add(MeetingEvent(meeting_id=meeting.id, user_id=user.id,
-                                    kind="leave", note="Участник отказался от встречи"))
-        purge_chat_if_ready(meeting)
-        close_member_presences(meeting)
-        purge_meeting_notifications(meeting)
-        bump_sync(feed=True, user_ids={meeting.owner_id, user.id}, meeting_ids={meeting.id})
-        db.session.commit()
-        emit_realtime({meeting.owner_id, user.id}, "meeting_left", meeting.id)
-        notify_user(
-            meeting.owner_id,
-            f"{user.name} отказался от встречи «{meeting.description}»",
-        )
-        return jsonify(ok=True, left=True)
-    if action == "no_show":
-        if utcnow() < normalize_dt(meeting.starts_at):
-            return jsonify(error="Неявку можно отметить только после назначенного времени"), 409
-        try:
-            target_id = int(target_id)
-        except (TypeError, ValueError):
-            return jsonify(error="Укажите участника, который не пришёл"), 400
-        if target_id == user.id or target_id not in accepted_user_ids(meeting):
-            return jsonify(error="Некорректный участник"), 400
-        note = str(data.get("note", "")).strip()[:180]
-        if len(note) < 5:
-            return jsonify(error="Коротко укажите, что произошло"), 400
-        if MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, user_id=user.id,
-            target_user_id=target_id, kind="no_show",
-        ).first():
-            return jsonify(error="Неявка уже отмечена"), 409
-    if action == "dispute_no_show":
-        no_show = MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, target_user_id=user.id, kind="no_show"
-        ).order_by(MeetingEvent.id.desc()).first()
-        if not no_show:
-            return jsonify(error="Нет отметки о неявке для оспаривания"), 409
-        if MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, user_id=user.id,
-            target_user_id=no_show.user_id, kind="no_show_disputed",
-        ).first():
-            return jsonify(error="Отметка уже оспорена"), 409
-        reason = str(data.get("note", "")).strip()[:180]
-        if len(reason) < 5:
-            return jsonify(error="Коротко укажите причину оспаривания"), 400
-        db.session.add(MeetingEvent(
-            meeting_id=meeting.id, user_id=user.id,
-            target_user_id=no_show.user_id, kind="no_show_disputed", note=reason,
-        ))
-        dispute_report = UserReport(
-            meeting_id=meeting.id,
-            reporter_id=user.id,
-            target_id=no_show.user_id,
-            category="no_show_dispute",
-            reason=reason,
-            status="new",
-        )
-        db.session.add(dispute_report)
-        db.session.flush()
-        queue_admin_report(dispute_report, independent_report_count(no_show.user_id))
-        bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id}, admin=True)
-        db.session.commit()
-        emit_meeting(meeting, "no_show_disputed")
-        notify_user(
-            no_show.user_id,
-            f"{user.name} оспорил отметку о неявке на встречу «{meeting.description}».",
-            kind="meeting_no_show_disputed",
-        )
-        return jsonify(ok=True, room=room_payload(meeting, user))
-    if action == "cancel":
-        state.status = "cancelled"
-        meeting.expires_at = utcnow()
-    elif action == "not_happened":
-        state.status = "cancelled"
-        meeting.expires_at = utcnow()
-        data["note"] = "Встреча не состоялась по договорённости"
-    elif action == "reschedule":
-        try:
-            starts_at = datetime.fromisoformat(str(data.get("starts_at", "")).replace("Z", "+00:00"))
-            starts_at = normalize_dt(starts_at)
-        except (TypeError, ValueError):
-            return jsonify(error="Выберите новое время встречи"), 400
-        if starts_at < utcnow() + timedelta(minutes=5) or starts_at > utcnow() + timedelta(days=7):
-            return jsonify(error="Новое время должно быть от 5 минут до 7 дней вперёд"), 400
-        MeetingConfirmation.query.filter_by(meeting_id=meeting.id).delete()
-        meeting.starts_at = starts_at
-        meeting.expires_at = starts_at + timedelta(minutes=60)
-        data["note"] = f"Новое время: {starts_at.isoformat()}"
-    elif action == "complete":
-        if len(accepted_user_ids(meeting)) < 2:
-            return jsonify(error="Сначала подтвердите участника встречи"), 409
-        existing = MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, user_id=user.id, kind="complete"
-        ).first()
-        if not existing:
-            db.session.add(MeetingEvent(
-                meeting_id=meeting.id, user_id=user.id, kind="complete",
-                note="Подтвердил, что встреча состоялась",
-            ))
-            db.session.flush()
-        if completed_by_all(meeting):
-            state.status = "completed"
-            meeting.expires_at = utcnow()
-            reward_completed_invites(accepted_user_ids(meeting))
-        else:
-            state.status = "active"
-            for member_id in accepted_user_ids(meeting) - {user.id}:
-                notify_user(
-                    member_id,
-                    f"{user.name} отметил, что встреча состоялась. Подтвердите результат в приложении.",
-                    kind="meeting_confirmation",
-                    dedupe_key=f"meeting-confirmation:{meeting.id}:{member_id}",
-                )
-    elif action == "late":
-        existing_late = MeetingEvent.query.filter_by(
-            meeting_id=meeting.id, user_id=user.id, kind="late"
-        ).all()
-        if existing_late:
-            for event in existing_late:
-                db.session.delete(event)
-            bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-            db.session.commit()
-            emit_meeting(meeting, "meeting_late")
-            return jsonify(ok=True, room=room_payload(meeting, user))
-    if action != "complete":
-        db.session.add(MeetingEvent(meeting_id=meeting.id, user_id=user.id, target_user_id=target_id,
-                                    kind=action, note=str(data.get("note", "")).strip()[:180] or None))
-    if action in {"cancel", "not_happened"}:
-        db.session.flush()
-        purge_chat_if_ready(meeting)
-        close_member_presences(meeting)
-        purge_meeting_notifications(meeting)
-    elif action == "complete":
-        close_member_presences(meeting)
-    members_for_sync = accepted_user_ids(meeting)
-    bump_sync(feed=action in {"cancel", "not_happened", "complete", "reschedule"},
-              user_ids=members_for_sync, meeting_ids={meeting.id},
-              notification_ids=members_for_sync - {user.id})
-    db.session.commit()
-    emit_meeting(meeting, f"meeting_{action}")
-    if action in {"cancel", "late", "no_show", "not_happened", "reschedule"} or (
-        action == "complete" and completed_by_all(meeting)
-    ):
-        action_text = {
-            "cancel": "Встреча отменена создателем",
-            "complete": (
-                "Встреча подтверждена обоими участниками"
-                if completed_by_all(meeting)
-                else f"{user.name} ждёт вашего подтверждения встречи"
-            ),
-            "late": f"{user.name} сообщает, что опаздывает",
-            "no_show": "По встрече отмечена неявка участника",
-            "not_happened": "Встреча не состоялась по договорённости",
-            "reschedule": "Встреча перенесена на другое время",
-        }[action]
-        for member_id in accepted_user_ids(meeting) - {user.id}:
-            notify_user(
-                member_id,
-                f"{action_text}: «{meeting.description}»",
-                kind=f"meeting_{action}",
-            )
-    return jsonify(ok=True, room=room_payload(meeting, user))
 
 
-@app.post("/api/meetings/<int:meeting_id>/feedback")
-@login_required
-def leave_feedback(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    completed = MeetingEvent.query.filter_by(
-        meeting_id=meeting.id, user_id=current_user().id, kind="complete"
-    ).first()
-    if not completed:
-        return jsonify(error="Оценку можно поставить после завершения встречи"), 409
-    try:
-        rating = int(json_body().get("rating"))
-    except (TypeError, ValueError):
-        rating = 0
-    if rating not in range(1, 6):
-        return jsonify(error="Поставьте оценку от 1 до 5"), 400
-    feedback = MeetingFeedback.query.filter_by(meeting_id=meeting.id, user_id=current_user().id).first()
-    if not feedback:
-        feedback = MeetingFeedback(
-            meeting_id=meeting.id, user_id=current_user().id, trace=f"rating:{rating}"
-        )
-        db.session.add(feedback)
-    else:
-        feedback.trace = f"rating:{rating}"
-    db.session.flush()
-    purge_chat_if_ready(meeting)
-    close_member_presences(meeting)
-    purge_meeting_notifications(meeting, {current_user().id})
-    bump_sync(feed=True, user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id})
-    db.session.commit()
-    emit_meeting(meeting, "feedback")
-    return jsonify(ok=True, closed=True)
 
 
-@app.post("/api/meetings/<int:meeting_id>/thanks")
-@login_required
-def thank_participant(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    state = MeetingState.query.filter_by(meeting_id=meeting.id).first()
-    if not state or state.status != "completed":
-        return jsonify(error="Поблагодарить можно после завершения встречи"), 409
-    user = current_user()
-    try:
-        receiver_id = int(json_body().get("target_user_id"))
-    except (TypeError, ValueError):
-        return jsonify(error="Укажите участника"), 400
-    if receiver_id == user.id or receiver_id not in accepted_user_ids(meeting):
-        return jsonify(error="Некорректный участник"), 400
-    thanks = MeetingThanks.query.filter_by(
-        meeting_id=meeting.id, giver_id=user.id, receiver_id=receiver_id).first()
-    if not thanks:
-        db.session.add(MeetingThanks(
-            meeting_id=meeting.id, giver_id=user.id, receiver_id=receiver_id,
-        ))
-        bump_sync(user_ids=accepted_user_ids(meeting), meeting_ids={meeting.id},
-                  notification_ids={receiver_id})
-        db.session.commit()
-        emit_meeting(meeting, "thanks")
-        notify_user(receiver_id, f"{user.name} поблагодарил вас после встречи «{meeting.description}»",
-                    kind="thanks",
-                    dedupe_key=f"thanks:{meeting.id}:{user.id}:{receiver_id}",)
-    return jsonify(ok=True, room=room_payload(meeting, user))
 
 
-@app.post("/api/meetings/<int:meeting_id>/report")
-@login_required
-def report_user(meeting_id):
-    meeting, error = meeting_room_or_error(meeting_id)
-    if error:
-        return error
-    data, reporter = json_body(), current_user()
-    operation_id = request_operation_id()
-    if operation_id == "":
-        return jsonify(error="Некорректный Operation ID", code="INVALID_OPERATION_ID"), 400
-    if replay := replay_operation(reporter, operation_id):
-        return replay
-    try:
-        target_id = int(data.get("target_user_id"))
-    except (TypeError, ValueError):
-        return jsonify(error="Укажите участника"), 400
-    if target_id == reporter.id or target_id not in accepted_user_ids(meeting):
-        return jsonify(error="Некорректный участник"), 400
-    lock_user_actions({reporter.id, target_id})
-    if replay := replay_operation(reporter, operation_id):
-        return replay
-    if not consume_action(reporter.id, "report", 5, 86400):
-        return jsonify(error="Лимит жалоб на сегодня исчерпан"), 429
-    reason = str(data.get("reason", "")).strip()[:180]
-    category = str(data.get("category", "other")).strip().lower()
-    if category not in REPORT_CATEGORIES - {"no_show_dispute"}:
-        return jsonify(error="Некорректная категория жалобы"), 400
-    if len(reason) < 3:
-        return jsonify(error="Опишите причину жалобы"), 400
-    if UserReport.query.filter_by(meeting_id=meeting.id, reporter_id=reporter.id, target_id=target_id).first():
-        return jsonify(error="Вы уже отправили жалобу на этого участника"), 409
-    report = UserReport(
-        meeting_id=meeting.id,
-        reporter_id=reporter.id,
-        target_id=target_id,
-        category=category,
-        reason=reason,
-        status="new",
-    )
-    db.session.add(report)
-    if data.get("block") and not UserBlock.query.filter_by(blocker_id=reporter.id, blocked_id=target_id).first():
-        db.session.add(UserBlock(blocker_id=reporter.id, blocked_id=target_id))
-    db.session.flush()
-    recent = utcnow() - timedelta(hours=24)
-    report_count = independent_report_count(target_id, recent)
-    if report_count >= 3:
-        moderation = UserModeration.query.filter_by(user_id=target_id).first()
-        if not moderation:
-            moderation = UserModeration(user_id=target_id, hidden_until=utcnow() + timedelta(hours=24),
-                                        reason="Три независимые жалобы за 24 часа")
-            db.session.add(moderation)
-        else:
-            moderation.hidden_until = utcnow() + timedelta(hours=24)
-        report.auto_hidden = 1
-    queue_admin_report(report, report_count)
-    payload = {"ok": True, "closed": True, "report_id": report.id, "report_count": report_count}
-    bump_sync(feed=bool(data.get("block") or report.auto_hidden),
-              user_ids={reporter.id, target_id}, meeting_ids={meeting.id}, admin=True)
-    remember_operation(reporter, operation_id, payload, 200)
-    db.session.commit()
-    return jsonify(payload)
 
 
-@app.get("/api/admin/reports")
-@admin_required
-def admin_reports():
-    query = UserReport.query
-    status = request.args.get("status", "").strip()
-    category = request.args.get("category", "").strip()
-    user_filter = request.args.get("user", "").strip()
-    date_filter = request.args.get("date", "").strip()
-    if status == "blocked":
-        query = query.filter(UserReport.decision == "block")
-    elif status == "auto_hidden":
-        query = query.filter(UserReport.auto_hidden == 1)
-    elif status:
-        query = query.filter(UserReport.status == status)
-    if category:
-        query = query.filter(UserReport.category == category)
-    if date_filter:
-        try:
-            date_start = normalize_dt(datetime.fromisoformat(date_filter))
-            query = query.filter(
-                UserReport.created_at >= date_start,
-                UserReport.created_at < date_start + timedelta(days=1),
-            )
-        except ValueError:
-            return jsonify(error="Некорректная дата"), 400
-    reports = query.order_by(UserReport.id.desc()).limit(200).all()
-    if user_filter:
-        reports = [item for item in reports if user_filter in {
-            anonymized_user_id(item.reporter_id), anonymized_user_id(item.target_id), str(item.id),
-        }]
-    return jsonify(items=[admin_report_payload(item) for item in reports])
 
 
-@app.get("/api/admin/reports/<int:report_id>")
-@admin_required
-def admin_report(report_id):
-    return jsonify(report=admin_report_payload(db.get_or_404(UserReport, report_id)))
 
 
 def admin_report_payload(item):
@@ -3664,60 +2432,8 @@ def admin_report_payload(item):
     }
 
 
-@app.get("/api/admin/dashboard")
-@admin_required
-def admin_dashboard():
-    today = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    effectively_blocked_at = utcnow() + timedelta(days=3650)
-    unresolved = {"new", "in_progress"}
-    return jsonify(
-        csrf_token=admin_csrf_token(),
-        revision=revision_value("admin"),
-        counts={
-            "new": UserReport.query.filter_by(status="new").count(),
-            "in_progress": UserReport.query.filter_by(status="in_progress").count(),
-            "auto_hidden": UserReport.query.filter_by(auto_hidden=1).count(),
-            "blocked": UserModeration.query.filter(
-                UserModeration.hidden_until >= effectively_blocked_at
-            ).count(),
-            "confirmed": UserReport.query.filter_by(status="confirmed").count(),
-            "dismissed": UserReport.query.filter_by(status="dismissed").count(),
-            "resolved_today": UserReport.query.filter(
-                UserReport.status.in_(("confirmed", "dismissed", "resolved")),
-                UserReport.reviewed_at >= today,
-            ).count(),
-            "unresolved": UserReport.query.filter(UserReport.status.in_(unresolved)).count(),
-        },
-    )
 
 
-@app.post("/api/admin/reports/<int:report_id>/evidence")
-@admin_required
-def admin_report_evidence(report_id):
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    report = db.get_or_404(UserReport, report_id)
-    admin = admin_user()
-    db.session.add(ModerationAction(
-        report_id=report.id,
-        moderator_id=admin.id,
-        action="view_evidence",
-        reason="Просмотр ограниченного фрагмента чата",
-    ))
-    incident_at = normalize_dt(report.created_at)
-    messages = ChatMessage.query.filter(
-        ChatMessage.meeting_id == report.meeting_id,
-        ChatMessage.created_at >= incident_at - timedelta(hours=2),
-        ChatMessage.created_at <= incident_at + timedelta(hours=2),
-    ).order_by(ChatMessage.id.desc()).limit(20).all()
-    bump_sync(admin=True)
-    db.session.commit()
-    return jsonify(items=[{
-        "id": message.id,
-        "author": anonymized_user_id(message.user_id),
-        "text": message.text,
-        "created_at": normalize_dt(message.created_at).isoformat(),
-    } for message in reversed(messages)])
 
 
 def apply_admin_action(report, admin, action, reason):
@@ -3771,36 +2487,8 @@ def apply_admin_action(report, admin, action, reason):
     return True
 
 
-@app.post("/api/admin/reports/<int:report_id>/action")
-@admin_required
-def admin_report_action(report_id):
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    report = db.get_or_404(UserReport, report_id)
-    action = str(json_body().get("action", "")).strip()
-    reason = str(json_body().get("reason", "")).strip()[:180]
-    if action != "take" and len(reason) < 3:
-        return jsonify(error="Укажите причину решения"), 400
-    if not apply_admin_action(report, admin_user(), action, reason):
-        return jsonify(error="Неизвестное действие"), 400
-    db.session.commit()
-    return jsonify(ok=True, report=admin_report_payload(report))
 
 
-@app.post("/api/admin/reports/<int:report_id>/decision")
-@admin_required
-def decide_admin_report(report_id):
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    admin = admin_user()
-    report = db.get_or_404(UserReport, report_id)
-    decision = str(json_body().get("decision", "")).strip()
-    if decision not in {"dismissed", "confirmed"}:
-        return jsonify(error="Выберите решение по жалобе"), 400
-    reason = str(json_body().get("reason", f"Решение по жалобе #{report.id}"))[:180]
-    apply_admin_action(report, admin, "confirm" if decision == "confirmed" else "dismiss", reason)
-    db.session.commit()
-    return jsonify(ok=True, decision=decision)
 
 
 @app.get("/api/admin/traffic")
@@ -3847,10 +2535,6 @@ def invitation_links(token):
     return {"url": telegram_url, "telegram_url": telegram_url, "pwa_url": f"{PUBLIC_URL}/?invite={token}"}
 
 
-@app.post("/api/invitations/claim")
-@login_required
-def claim_pwa_invitation():
-    return jsonify(claimed=claim_invitation(current_user(), json_body().get("token")))
 
 
 def end_of_app_day(now, zone=None):
@@ -3859,35 +2543,8 @@ def end_of_app_day(now, zone=None):
             + timedelta(days=1)).astimezone(timezone.utc)
 
 
-@app.get("/api/invitations")
-@login_required
-def list_invitations():
-    user = current_user()
-    transaction_lock(User.query.filter_by(id=user.id), User.id)
-    account = invite_account(user.id)
-    db.session.commit()
-    items = Invitation.query.filter_by(inviter_id=user.id).order_by(Invitation.id.desc()).all()
-    rewarded = Invitation.query.filter_by(inviter_id=user.id, status="rewarded").count()
-    return jsonify(available=account.available, rewarded=rewarded,
-                   develops_club=rewarded > 0,
-                   items=[{**invitation_links(item.token),
-                           "status": item.status} for item in items])
 
 
-@app.post("/api/invitations")
-@login_required
-def create_invitation():
-    user = current_user()
-    transaction_lock(User.query.filter_by(id=user.id), User.id)
-    account = invite_account(user.id)
-    if account.available <= 0:
-        return jsonify(error="Приглашения закончились. Оно вернётся после успешной встречи приглашённого"), 409
-    token = secrets.token_urlsafe(12)
-    account.available -= 1
-    invitation = Invitation(token=token, inviter_id=user.id, status="created")
-    db.session.add(invitation)
-    db.session.commit()
-    return jsonify(ok=True, available=account.available, **invitation_links(token)), 201
 
 
 @app.get("/")
@@ -4011,234 +2668,16 @@ def _deed_payload(deed, viewer=None):
     }
 
 
-@app.get("/api/v2/good-deeds")
-def list_good_deeds_v2():
-    viewer = current_user()
-    query = GoodDeed.query
-    can_moderate = bool(viewer and viewer.telegram_id in ADMIN_TELEGRAM_IDS)
-    if not can_moderate:
-        eligible = db.session.query(DeedCoordination.deed_id).join(
-            GoodDeed, GoodDeed.id == DeedCoordination.deed_id
-        ).join(VerifiedOrganizer, VerifiedOrganizer.user_id == GoodDeed.owner_id).join(
-            OrganizerCoordinator, (OrganizerCoordinator.organizer_id == GoodDeed.owner_id)
-            & (OrganizerCoordinator.user_id == DeedCoordination.coordinator_id)
-        ).filter(VerifiedOrganizer.active.is_(True), ~GoodDeed.owner_id.in_(hidden_accounts()),
-                 ~DeedCoordination.coordinator_id.in_(hidden_accounts()))
-        visible = ((GoodDeed.status == "active") & GoodDeed.id.in_(eligible)) | (GoodDeed.status == "completed")
-        if viewer:
-            managed = db.session.query(DeedCoordination.deed_id).filter_by(coordinator_id=viewer.id)
-            query = query.filter(visible | (GoodDeed.owner_id == viewer.id) | GoodDeed.id.in_(managed))
-        else:
-            query = query.filter(visible)
-    deeds = query.order_by(GoodDeed.starts_at.asc()).limit(100).all()
-    organizer = active_organizer(viewer.id) if viewer else None
-    choices = [{"id": row.user_id, "label": row.label}
-               for row in OrganizerCoordinator.query.filter_by(organizer_id=viewer.id)
-               if not user_hidden(row.user_id)] if organizer else []
-    return jsonify(organizer=organizer.name if organizer else None, coordinators=choices, enabled=launch_modules()["good_deeds"], items=[_deed_payload(item, viewer) for item in deeds], can_moderate=can_moderate,
-                   csrf_token=admin_csrf_token() if can_moderate else None)
 
 
-@app.post("/api/v2/good-deeds")
-def create_good_deed_v2():
-    user = current_user()
-    if not user:
-        return jsonify(error="Нужна регистрация через Telegram"), 401
-    if not user_profile_payload(user)["completed"]:
-        return jsonify(error="Сначала заполните профиль и добавьте селфи"), 409
-    data = json_body()
-    if data.get("public_site_confirmed") is not True:
-        return jsonify(error="Подтвердите согласованное общедоступное место и правила безопасности"), 400
-    direction = str(data.get("direction", "community"))
-    if direction not in GOOD_DEED_DIRECTIONS:
-        return jsonify(error="Выберите направление акции"), 400
-    title = str(data.get("title", "")).strip()[:120]
-    description = str(data.get("description", "")).strip()[:500]
-    organizer = active_organizer(user.id)
-    coordinator_id = data.get("coordinator_id")
-    if not organizer or type(coordinator_id) is not int or not eligible_coordinator(user.id, coordinator_id):
-        return jsonify(error="Нужны проверенный организатор и назначенный координатор"), 403
-    coordinator = db.session.get(OrganizerCoordinator, (user.id, coordinator_id))
-    area = str(data.get("area", "")).strip()[:120]
-    instructions = str(data.get("instructions", "")).strip()[:500]
-    starts_at = _parse_start(str(data.get("starts_at", "")))
-    try:
-        duration = min(max(int(data.get("duration_minutes", 120)), 30), 480)
-        capacity = min(max(int(data.get("capacity", 10)), 2), 100)
-    except (TypeError, ValueError):
-        return jsonify(error="Проверьте длительность и количество участников"), 400
-    if min(map(len, [title, description, area, instructions])) < 3 or not starts_at:
-        return jsonify(error="Заполните организатора, координатора, место, время, задачу и инструкции"), 400
-    if starts_at < utcnow() - timedelta(minutes=5):
-        return jsonify(error="Время акции уже прошло"), 400
-    if not place_is_public(area) or prohibited_activity(title, description, instructions, area) or any(re.search(
-        r"квартир|подъезд|парол|банковск|паспорт|передач\w* денег|медицинск|опасн\w* работ", field.casefold()
-    ) for field in (description, instructions)):
-        return jsonify(error="Допустима безопасная помощь в публичном месте"), 400
-    deed = GoodDeed(
-        owner_id=user.id,
-        title=title,
-        direction=direction,
-        description=description,
-        organizer_name=organizer.name,
-        coordinator_name=coordinator.label,
-        area=area,
-        starts_at=starts_at,
-        duration_minutes=duration,
-        capacity=capacity,
-        instructions=instructions,
-        status="pending",
-    )
-    transaction_lock(User.query.filter_by(id=user.id), User.id)
-    if not consume_action(user.id, "good_deed", 5, 86400):
-        return jsonify(error="Дневной лимит новых акций исчерпан"), 429
-    db.session.add(deed)
-    db.session.flush()
-    db.session.add(DeedCoordination(deed_id=deed.id, coordinator_id=coordinator_id))
-    db.session.commit()
-    return jsonify(ok=True, item=_deed_payload(deed, user), pending=True), 201
 
 
-@app.post("/api/v2/good-deeds/<int:deed_id>/join")
-def join_good_deed_v2(deed_id):
-    user = current_user()
-    if not user:
-        return jsonify(error="Нужна регистрация через Telegram"), 401
-    if not user_profile_payload(user)["completed"]:
-        return jsonify(error="Сначала заполните профиль и добавьте селфи"), 409
-    deed = transaction_lock(GoodDeed.query.filter_by(id=deed_id), GoodDeed.id)
-    if deed is None:
-        abort(404)
-    if deed.status != "active" or normalize_dt(deed.starts_at) <= utcnow():
-        return jsonify(error="Запись на эту акцию закрыта"), 409
-    participant = GoodDeedParticipant.query.filter_by(deed_id=deed.id, user_id=user.id).first()
-    desired = json_body().get("joined", not bool(participant))
-    if type(desired) is not bool:
-        return jsonify(error="Укажите статус участия"), 400
-    if not desired:
-        if participant:
-            db.session.delete(participant)
-    elif not participant:
-        if user.id in (deed.owner_id, deed_coordinator(deed)):
-            return jsonify(error="Организатор и координатор управляют акцией без записи"), 403
-        if not active_organizer(deed.owner_id) or not deed_coordinator(deed):
-            return jsonify(error="Запись приостановлена до проверки организатора и координатора"), 409
-        count = GoodDeedParticipant.query.filter(
-            GoodDeedParticipant.deed_id == deed.id,
-            GoodDeedParticipant.status.in_(["joined", "confirmed"]),
-        ).count()
-        if count >= deed.capacity:
-            return jsonify(error="Команда уже набрана"), 409
-        db.session.add(GoodDeedParticipant(deed_id=deed.id, user_id=user.id, status="joined"))
-    db.session.commit()
-    return jsonify(ok=True, joined=desired, item=_deed_payload(deed, user))
 
 
-@app.post("/api/v2/good-deeds/<int:deed_id>/complete")
-def complete_good_deed_v2(deed_id):
-    user = current_user()
-    if not user:
-        return jsonify(error="Нужна регистрация через Telegram"), 401
-    deed = transaction_lock(GoodDeed.query.filter_by(id=deed_id), GoodDeed.id)
-    if deed is None:
-        abort(404)
-    if user.telegram_id not in ADMIN_TELEGRAM_IDS and (
-        not active_organizer(deed.owner_id) or user.id not in (deed.owner_id, deed_coordinator(deed))
-    ):
-        return jsonify(error="Результат подтверждает организатор"), 403
-    if deed.status != "active" or normalize_dt(deed.starts_at) + timedelta(minutes=deed.duration_minutes) > utcnow():
-        return jsonify(error="Результат доступен после запланированного окончания опубликованной акции"), 409
-    data = json_body()
-    result = str(data.get("result_summary", "")).strip()[:500]
-    if len(result) < 5:
-        return jsonify(error="Коротко опишите результат доброго дела"), 400
-    try:
-        hours = min(max(float(data.get("hours", deed.duration_minutes / 60)), 0.5), 12)
-    except (TypeError, ValueError):
-        return jsonify(error="Некорректное количество часов"), 400
-    selection = data.get("participant_ids")
-    if selection is not None and (
-        not isinstance(selection, list) or any(type(value) is not int for value in selection)
-    ):
-        return jsonify(error="Выберите участников"), 400
-    if not math.isfinite(hours):
-        return jsonify(error="Некорректное количество часов"), 400
-    participant_ids = set(selection) if selection is not None else None
-    thanks = str(data.get("thanks") or "").strip()[:180]
-    if prohibited_activity(result, thanks):
-        return jsonify(error="Результат содержит недопустимые данные"), 400
-    participants = GoodDeedParticipant.query.filter_by(deed_id=deed.id).all()
-    excluded = {deed.owner_id, deed_coordinator(deed)}
-    for participant in participants:
-        if participant.user_id in excluded:
-            continue
-        if participant_ids is None or participant.user_id in participant_ids:
-            participant.status = "confirmed"
-            participant.hours = hours
-            participant.thanks = thanks or None
-            participant.confirmed_at = utcnow()
-    deed.status = "completed"
-    deed.result_summary = result
-    db.session.commit()
-    return jsonify(ok=True, item=_deed_payload(deed, user))
 
 
-@app.get("/api/v2/good-trace")
-def good_trace_v2():
-    user = current_user()
-    if not user:
-        return jsonify(error="Нужна регистрация через Telegram"), 401
-    rows = GoodDeedParticipant.query.filter_by(user_id=user.id, status="confirmed").all()
-    deed_ids = [row.deed_id for row in rows]
-    deeds = GoodDeed.query.filter(GoodDeed.id.in_(deed_ids)).all() if deed_ids else []
-    return jsonify(
-        confirmed_deeds=len(rows),
-        thanks=sum(bool(row.thanks) for row in rows),
-        hours=round(sum(row.hours for row in rows), 1),
-        directions=sorted({GOOD_DEED_DIRECTIONS[deed.direction] for deed in deeds}),
-        appreciations=[{"deed": deed.title, "text": row.thanks}
-                       for deed in deeds for row in rows if row.deed_id == deed.id and row.thanks],
-    )
 
 
-@app.post("/api/v2/admin/good-deeds/<int:deed_id>/decision")
-@login_required
-def moderate_good_deed(deed_id):
-    user = current_user()
-    if user.telegram_id not in ADMIN_TELEGRAM_IDS:
-        return jsonify(error="Нет доступа"), 403
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    deed = transaction_lock(GoodDeed.query.filter_by(id=deed_id), GoodDeed.id)
-    if not deed:
-        abort(404)
-    if deed.owner_id == user.id:
-        return jsonify(error="Акцию проверяет независимый модератор"), 403
-    decision = json_body().get("decision")
-    if decision not in ("active", "rejected"):
-        return jsonify(error="Выберите публикацию или отклонение"), 400
-    if deed.status != "pending" and not (deed.status == "active" and not deed_coordinator(deed)):
-        return jsonify(error="Решение уже принято"), 409
-    if decision == "active":
-        if not launch_modules()["good_deeds"]:
-            return jsonify(error="Публикация акций приостановлена"), 409
-        organizer = active_organizer(deed.owner_id)
-        coordinator_id = deed_coordinator(deed) or json_body().get("coordinator_id")
-        if (not organizer or type(coordinator_id) is not int or not eligible_coordinator(deed.owner_id, coordinator_id)
-                or coordinator_id == user.id):
-            return jsonify(error="Нужны проверенные организатор и координатор, отдельные от модератора"), 409
-        if normalize_dt(deed.starts_at) <= utcnow() or not place_is_public(deed.area) or prohibited_activity(
-            deed.title, deed.description, deed.area, deed.instructions
-        ):
-            return jsonify(error="Проверьте публичное место, содержание и срок акции"), 409
-        coordinator = db.session.get(OrganizerCoordinator, (deed.owner_id, coordinator_id))
-        db.session.merge(DeedCoordination(deed_id=deed.id, coordinator_id=coordinator_id))
-        deed.organizer_name, deed.coordinator_name = organizer.name, coordinator.label
-    deed.status = decision
-    db.session.add(ModerationAction(moderator_id=user.id, action="good_deed_decision",
-                                    metadata_json=json.dumps({"deed_id": deed.id, "decision": decision})))
-    db.session.commit()
-    return jsonify(ok=True, item=_deed_payload(deed, user))
 
 
 class TelegramPreference(db.Model):
@@ -4369,9 +2808,9 @@ def process_user_telegram_outbox(limit=20):
         row.status = "cancelled"
         if allowed:
             message = {
-                "presence_reminder": "Вы открыты к общению уже час. Изменить статус можно в «Сейчас».",
-                "company_watch": "В «Сейчас» появилась компания по вашей подписке.",
-            }.get(event, TASK_ALERTS.get(event.removeprefix("task_"), "В «Сейчас» есть новое событие встречи."))
+                "presence_reminder": "Вы открыты к общению уже час. Изменить статус можно в «Поручения».",
+                "company_watch": "В «Поручения» появилась компания по вашей подписке.",
+            }.get(event, TASK_ALERTS.get(event.removeprefix("task_"), "В «Поручения» есть новое событие встречи."))
             try:
                 result = telegram_api("sendMessage", {
                     "chat_id": user.telegram_id, "text": f"{message}\n{PUBLIC_URL}/",
@@ -4415,51 +2854,6 @@ def telegram_preferences():
                    bot_url=f"https://t.me/{BOT_USERNAME}")
 
 
-@app.route("/api/company-watch", methods=["GET", "POST", "DELETE"])
-@login_required
-def company_watch():
-    user = current_user()
-    if request.method != "GET":
-        transaction_lock(User.query.filter_by(id=user.id), User.id)
-    watch = db.session.get(CompanyWatch, user.id)
-    if request.method == "DELETE":
-        if watch:
-            db.session.delete(watch)
-            db.session.commit()
-        return jsonify(active=False)
-    if request.method == "POST":
-        modules = launch_modules()
-        if user_hidden(user.id) or not modules["notifications"] or not modules["meetings"]:
-            return jsonify(error="Новые подписки временно недоступны"), 409
-        if not completed_profile(user):
-            return jsonify(error="Сначала заполните профиль"), 403
-        preference = db.session.get(TelegramPreference, user.id)
-        if not (BOT_TOKEN and preference and preference.enabled and user.telegram_id.isdigit()):
-            return jsonify(error="Включите Telegram-уведомления в профиле и запустите бота"), 409
-        data = json_body()
-        category, radius, window = data.get("category"), data.get("radius"), data.get("window")
-        zone = submitted_time_zone(data.get("time_zone"))
-        if zone is None:
-            return jsonify(error="Некорректный часовой пояс"), 400
-        lat, lon = data.get("latitude"), data.get("longitude")
-        if not isinstance(category, str) or category not in VALID_CATEGORIES or type(radius) is not int or radius not in (3, 5, 10, 12) or window not in ("hour", "today") or not valid_coordinates(lat, lon):
-            return jsonify(error="Проверьте занятие, радиус, время и геолокацию"), 400
-        if not consume_action(user.id, "company_watch", 5, 3600):
-            return jsonify(error="Слишком много изменений подписки"), 429
-        if not watch:
-            watch = CompanyWatch(user_id=user.id)
-            db.session.add(watch)
-        now = utcnow()
-        watch.token, watch.category = secrets.token_hex(16), category
-        watch.latitude, watch.longitude = approximate_zone(float(lat), float(lon))
-        watch.radius, watch.starts_at = radius, now
-        watch.ends_at = now + timedelta(hours=1) if window == "hour" else end_of_app_day(now, zone)
-        watch.matched = 0
-        db.session.commit()
-    active = bool(watch and not watch.matched and normalize_dt(watch.ends_at) > utcnow())
-    return jsonify(active=active, matched=bool(watch and watch.matched),
-                   ends_at=normalize_dt(watch.ends_at).isoformat() if watch else None,
-                   category=watch.category if watch else None, radius=watch.radius if watch else None)
 
 
 def process_company_watches():
@@ -5112,7 +3506,12 @@ MEETING_ENTRY_ENDPOINTS = {"create_meeting", "repeat_meeting", "express_interest
 
 def launch_modules():
     setting = db.session.get(ReleaseSetting, "launch_modules")
-    return json.loads(setting.value) if setting else DEFAULT_MODULES
+    modules = dict(DEFAULT_MODULES)
+    if setting:
+        modules.update(json.loads(setting.value))
+    for module in ['meetings', 'good_deeds']:
+        modules[module] = False
+    return modules
 
 
 def write_release_setting(key, value):
@@ -5230,61 +3629,8 @@ def deed_coordinator(deed):
     return link.coordinator_id if link and eligible_coordinator(deed.owner_id, link.coordinator_id) else None
 
 
-@app.route("/api/admin/organizers", methods=["GET", "POST"])
-@admin_required
-def admin_organizers():
-    if request.method == "POST":
-        if not verify_admin_csrf():
-            return jsonify(error="CSRF-проверка не пройдена"), 403
-        data = json_body()
-        user_id, active = data.get("user_id"), data.get("active")
-        name, reason = str(data.get("name") or "").strip(), str(data.get("reason") or "").strip()
-        if type(user_id) is not int or type(active) is not bool or not 3 <= len(name) <= 120 or not 3 <= len(reason) <= 180 or prohibited_activity(name):
-            return jsonify(error="Укажите аккаунт, публичное имя и основание проверки"), 400
-        target = transaction_lock(User.query.filter_by(id=user_id), User.id)
-        if not target or target.id == current_user().id or not completed_profile(target):
-            return jsonify(error="Нужна заполненная анкета другого аккаунта"), 400
-        record = db.session.get(VerifiedOrganizer, user_id)
-        if record:
-            record.name, record.active = name, active
-        else:
-            db.session.add(VerifiedOrganizer(user_id=user_id, name=name, active=active))
-        launch_audit("organizer_review", {"user_id": user_id, "active": active}, reason)
-        db.session.commit()
-    return jsonify(items=[{"user_id": row.user_id, "name": row.name, "active": row.active,
-                           "coordinators": [{"user_id": item.user_id, "label": item.label}
-                                            for item in OrganizerCoordinator.query.filter_by(organizer_id=row.user_id)]}
-                          for row in VerifiedOrganizer.query.order_by(VerifiedOrganizer.user_id.desc()).limit(100)],
-                   csrf_token=admin_csrf_token())
 
 
-@app.post("/api/admin/organizers/<int:organizer_id>/coordinators")
-@admin_required
-def admin_organizer_coordinators(organizer_id):
-    if not verify_admin_csrf():
-        return jsonify(error="CSRF-проверка не пройдена"), 403
-    data = json_body()
-    user_id, active = data.get("user_id"), data.get("active")
-    label = str(data.get("label") or "").strip()
-    record = transaction_lock(VerifiedOrganizer.query.filter_by(user_id=organizer_id), VerifiedOrganizer.user_id)
-    if not record:
-        abort(404)
-    if type(user_id) is not int or type(active) is not bool:
-        return jsonify(error="Укажите аккаунт координатора"), 400
-    existing = db.session.get(OrganizerCoordinator, (organizer_id, user_id))
-    if active:
-        user = db.session.get(User, user_id)
-        if not user or user.id == current_user().id or not completed_profile(user) or not 3 <= len(label) <= 120 or prohibited_activity(label):
-            return jsonify(error="Нужна заполненная анкета координатора и публичное имя"), 400
-        if existing:
-            existing.label = label
-        else:
-            db.session.add(OrganizerCoordinator(organizer_id=organizer_id, user_id=user_id, label=label))
-    elif existing:
-        db.session.delete(existing)
-    launch_audit("organizer_coordinator", {"organizer_id": organizer_id, "user_id": user_id, "active": active})
-    db.session.commit()
-    return jsonify(ok=True)
 
 
 @app.route("/api/private/task-work-area", methods=["GET", "POST", "DELETE"])
@@ -5567,4 +3913,4 @@ if os.getenv("ALEMBIC_RUNNING") != "1" and not ALLOW_TEST_AUTH:
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")))
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8090")))

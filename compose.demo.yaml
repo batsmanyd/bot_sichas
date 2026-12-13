@@ -1,4 +1,4 @@
-name: sichas-demo
+name: porucheniya-standalone-demo
 services:
   demo:
     build:
@@ -8,9 +8,9 @@ services:
       SICHAS_LOCAL_DEMO: "1"
       APP_ENV: development
       DATABASE_URL: sqlite:////demo-data/sichas-demo.db
-      PUBLIC_URL: http://127.0.0.1:8081
+      PUBLIC_URL: http://127.0.0.1:8091
     ports:
-      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:8091:8080"
     volumes:
       - demo-data:/demo-data
     healthcheck:

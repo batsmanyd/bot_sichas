@@ -1,15 +1,17 @@
 param(
+    [Parameter(Mandatory=$true)][ValidatePattern('^[a-zA-Z0-9_]{5,32}$')][string]$BotUsername,
     [Parameter(Mandatory=$true)][Uri]$PublicUrl,
     [Parameter(Mandatory=$true)][ValidatePattern('^[1-9][0-9]*$')][string]$AdminTelegramId
 )
 $ErrorActionPreference = 'Stop'
+if ($BotUsername -eq 'vmeste_rjadom_bot') { throw 'Use a separate Telegram bot.' }
 if ($PublicUrl.Scheme -ne 'https' -or !$PublicUrl.Host -or $PublicUrl.AbsolutePath -ne '/' -or
     $PublicUrl.UserInfo -or $PublicUrl.Query -or $PublicUrl.Fragment) {
     throw 'Use the HTTPS origin, without a path, query or credentials.'
 }
 
 function Invoke-Compose {
-    & docker compose --project-name sichas-telegram --env-file .env.pc-telegram -f compose.production.yaml @args
+    & docker compose --project-name porucheniya-telegram --env-file .env.pc-telegram -f compose.production.yaml @args
     if ($LASTEXITCODE -ne 0) { throw 'Docker Compose failed. See the output above.' }
 }
 
@@ -26,7 +28,7 @@ $previousPort = $env:SICHAS_HTTP_PORT
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $env:SICHAS_ENV_FILE = '.env.pc-telegram'
-    $env:SICHAS_HTTP_PORT = '8082'
+    $env:SICHAS_HTTP_PORT = '8092'
     $config = '.env.pc-telegram'
     if (!(Test-Path -LiteralPath $config)) {
         $secret = Read-Host -Prompt 'Telegram bot token' -AsSecureString
@@ -39,7 +41,7 @@ try {
               "TELEGRAM_BOT_TOKEN=$token", "POSTGRES_PASSWORD=$password",
               "DATABASE_URL=postgresql://sichas:${password}@postgres:5432/sichas",
               "PUBLIC_URL=$origin", "ADMIN_TELEGRAM_IDS=$AdminTelegramId",
-              'BOT_USERNAME=vmeste_rjadom_bot', 'ALLOW_TEST_AUTH=false', 'ENABLE_SSE=false') |
+              "BOT_USERNAME=$BotUsername", 'ALLOW_TEST_AUTH=false', 'ENABLE_SSE=false') |
                 Set-Content -LiteralPath $config -Encoding ascii
         } finally {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
@@ -93,7 +95,7 @@ print('Telegram bot and webhook preflight passed.')
     }
     if (!$ready.ok -or !$ready.telegram_bot_configured) { throw 'HTTPS or Telegram bot setup is not ready.' }
     if (!(Invoke-RestMethod -Uri "$origin/ready" -TimeoutSec 15).ok) { throw 'Application readiness check failed.' }
-    Write-Host "Sichas is reachable at $origin and ready for Telegram testing."
+    Write-Host "Porucheniya is reachable at $origin and ready for Telegram testing."
 } finally {
     $env:SICHAS_ENV_FILE = $previousEnvFile
     $env:SICHAS_HTTP_PORT = $previousPort

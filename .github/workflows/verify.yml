@@ -2,7 +2,7 @@ name: Verify
 on:
   pull_request:
   push:
-    branches: [development/0.18]
+    branches: [standalone/porucheniya]
 permissions:
   contents: read
 jobs:

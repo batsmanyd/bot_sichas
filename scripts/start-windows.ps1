@@ -8,7 +8,7 @@ function Invoke-Docker {
     if ($LASTEXITCODE -ne 0) { throw 'Docker command failed. See the output above.' }
 }
 
-function New-SichasKey {
+function New-PorucheniyaKey {
     $random = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try {
         $bytes = New-Object byte[] 32
@@ -19,10 +19,10 @@ function New-SichasKey {
     }
 }
 
-function Open-Sichas($address, $path) {
+function Open-Porucheniya($address, $path) {
     $health = Invoke-RestMethod -Uri "$address/health"
     if (-not $health.ok) { throw 'Application health check failed.' }
-    Write-Host "Sichas $($health.version) is ready at $address$path"
+    Write-Host "Porucheniya $($health.version) is ready at $address$path"
     if (-not $NoBrowser) { Start-Process "$address$path" }
 }
 
@@ -32,13 +32,13 @@ if ((Invoke-Docker info --format '{{.OSType}}') -ne 'linux') {
 if ($Demo) {
     if ($Rollback) { throw 'Choose -Demo or -Rollback.' }
     Invoke-Docker compose -f compose.demo.yaml up --build -d --wait
-    Open-Sichas 'http://127.0.0.1:8081' '/demo'
+    Open-Porucheniya 'http://127.0.0.1:8091' '/demo'
     exit
 }
 
 $backupRoot = Join-Path (Get-Location) 'local-backups'
 if (-not $Rollback -and -not (Test-Path -LiteralPath '.env')) {
-    @("SECRET_KEY=$(New-SichasKey)", "SELFIE_ENCRYPTION_KEY=$(New-SichasKey)") |
+    @("SECRET_KEY=$(New-PorucheniyaKey)", "SELFIE_ENCRYPTION_KEY=$(New-PorucheniyaKey)") |
         Set-Content -LiteralPath '.env' -Encoding ascii
 }
 
@@ -92,7 +92,7 @@ try {
             $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
             $snapshot = New-Item -ItemType Directory -Path (Join-Path $backupRoot $stamp) -Force
             $image = Invoke-Docker inspect $existing --format '{{.Image}}'
-            $rollbackImage = "sichas-local:rollback-$stamp"
+            $rollbackImage = "porucheniya-local:rollback-$stamp"
             Invoke-Docker tag $image $rollbackImage
             Copy-Item -LiteralPath '.env' -Destination (Join-Path $snapshot.FullName '.env')
             $env:SICHAS_LOCAL_IMAGE = $rollbackImage
@@ -100,10 +100,10 @@ try {
             Set-Content -LiteralPath (Join-Path $snapshot.FullName 'image.txt') -Encoding ascii -Value $rollbackImage
             Write-Host "Backup saved to $($snapshot.FullName)"
         }
-        $env:SICHAS_LOCAL_IMAGE = 'sichas-local:current'
+        $env:SICHAS_LOCAL_IMAGE = 'porucheniya-local:current'
         Invoke-Docker compose up --build -d --wait
     }
-    Open-Sichas 'http://127.0.0.1:8080' '/'
+    Open-Porucheniya 'http://127.0.0.1:8090' '/'
 } finally {
     $env:SICHAS_LOCAL_IMAGE = $previousImage
 }

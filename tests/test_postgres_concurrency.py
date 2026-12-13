@@ -71,84 +71,9 @@ class PostgresConcurrencyTest(unittest.TestCase):
         clone.set_cookie(cookie_name, cookie.value, domain="localhost")
         return clone
 
-    def test_two_owners_cannot_accept_one_user(self):
-        first_owner, second_owner, participant = [main.app.test_client() for _ in range(3)]
-        for client, number in zip((first_owner, second_owner, participant), (501, 502, 503)):
-            self.login(client, number)
-        first_meeting = self.create_meeting(first_owner, "Первая встреча")
-        second_meeting = self.create_meeting(second_owner, "Вторая встреча")
-        participant.post(f"/api/meetings/{first_meeting}/interest", json={})
-        participant.post(f"/api/meetings/{second_meeting}/interest", json={})
-        first_interest = first_owner.get("/api/interests").get_json()["incoming"][0]["id"]
-        second_interest = second_owner.get("/api/interests").get_json()["incoming"][0]["id"]
-        responses = self.concurrent_post([
-            lambda: first_owner.post(f"/api/interests/{first_interest}/decision", json={"decision": "accepted"}),
-            lambda: second_owner.post(f"/api/interests/{second_interest}/decision", json={"decision": "accepted"}),
-        ])
-        self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
 
-    def test_group_last_place_cannot_be_overfilled(self):
-        owner = main.app.test_client()
-        self.login(owner, 510)
-        meeting_id = self.create_meeting(owner, "Группа", "group")
-        accepted_clients = []
-        for number in range(511, 515):
-            client = main.app.test_client()
-            self.login(client, number)
-            client.post(f"/api/meetings/{meeting_id}/interest", json={})
-            interest_id = next(item["id"] for item in owner.get("/api/interests").get_json()["incoming"]
-                               if item["status"] == "pending")
-            owner.post(f"/api/interests/{interest_id}/decision", json={"decision": "accepted"})
-            accepted_clients.append(client)
-        pending_ids = []
-        for number in (515, 516):
-            client = main.app.test_client()
-            self.login(client, number)
-            client.post(f"/api/meetings/{meeting_id}/interest", json={})
-        pending_ids = [item["id"] for item in owner.get("/api/interests").get_json()["incoming"]
-                       if item["status"] == "pending"]
-        concurrent_owners = [self.clone_client(owner) for _ in pending_ids]
-        responses = self.concurrent_post([
-            lambda value=value, client=client: client.post(
-                f"/api/interests/{value}/decision", json={"decision": "accepted"}
-            )
-            for value, client in zip(pending_ids, concurrent_owners)
-        ])
-        self.assertEqual(sorted(response.status_code for response in responses), [200, 409])
-        self.assertEqual(main.Interest.query.filter_by(meeting_id=meeting_id, status="accepted").count(), 5)
 
-    def test_repeated_operation_returns_original_result(self):
-        owner, participant = main.app.test_client(), main.app.test_client()
-        self.login(owner, 520)
-        self.login(participant, 521)
-        meeting_id = self.create_meeting(owner, "Повтор операции")
-        participant.post(f"/api/meetings/{meeting_id}/interest", json={})
-        interest_id = owner.get("/api/interests").get_json()["incoming"][0]["id"]
-        headers = {"X-Operation-ID": "accept-operation-520"}
-        first = owner.post(f"/api/interests/{interest_id}/decision", json={"decision": "accepted"}, headers=headers)
-        replay = owner.post(f"/api/interests/{interest_id}/decision", json={"decision": "accepted"}, headers=headers)
-        self.assertEqual((first.status_code, replay.status_code), (200, 200))
-        self.assertTrue(replay.get_json()["replayed"])
 
-    def test_same_accept_operation_is_replayed_concurrently(self):
-        owner, participant = main.app.test_client(), main.app.test_client()
-        self.login(owner, 530)
-        self.login(participant, 531)
-        meeting_id = self.create_meeting(owner, "Одновременный повтор")
-        participant.post(f"/api/meetings/{meeting_id}/interest", json={})
-        interest_id = owner.get("/api/interests").get_json()["incoming"][0]["id"]
-        clients = [self.clone_client(owner), self.clone_client(owner)]
-        headers = {"X-Operation-ID": "concurrent-accept-operation-530"}
-        responses = self.concurrent_post([
-            lambda client=client: client.post(
-                f"/api/interests/{interest_id}/decision",
-                json={"decision": "accepted"},
-                headers=headers,
-            )
-            for client in clients
-        ])
-        self.assertEqual([response.status_code for response in responses], [200, 200])
-        self.assertEqual(sum(bool(response.get_json().get("replayed")) for response in responses), 1)
 
     def test_launch_rate_limit_is_atomic_across_requests(self):
         from unittest.mock import patch

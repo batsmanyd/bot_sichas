@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Сейчас — люди рядом",
-  "short_name": "Сейчас",
-  "description": "Найти компанию рядом прямо сейчас",
+  "name": "Поручения",
+  "short_name": "Поручения",
+  "description": "Задания, исполнители и приёмка результата",
   "start_url": "/?source=installed&v=20260718",
   "scope": "/",
   "display": "standalone",

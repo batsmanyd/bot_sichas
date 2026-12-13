@@ -1,5 +1,5 @@
 const offlineUrl = '/offline.html';
-const cacheName = 'sichas-public-offline-v1';
+const cacheName = 'porucheniya-public-offline-v1';
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.add(offlineUrl)).then(() => self.skipWaiting()));
@@ -7,7 +7,7 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(keys => Promise.all(
-    keys.filter(key => key.startsWith('sichas-public-offline-') && key !== cacheName).map(key => caches.delete(key))
+    keys.filter(key => key.startsWith('porucheniya-public-offline-') && key !== cacheName).map(key => caches.delete(key))
   )).then(() => self.clients.claim()));
 });
 
