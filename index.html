@@ -327,6 +327,31 @@ $('taskReopenForm').onsubmit=async event=>{
   }catch(error){$('taskReopenError').textContent=error.message}
 };
 
+document.querySelectorAll('[data-close-dialog]').forEach(button=>{
+  button.onclick=()=>$(button.dataset.closeDialog).close();
+});
+async function prepareAttachment(file){
+  if(!['image/jpeg','image/webp','image/png'].includes(file.type))throw Error('Выберите JPEG, PNG или WebP.');
+  const url=URL.createObjectURL(file);
+  try{
+    const img=new Image();
+    img.src=url;
+    await img.decode();
+    const canvas=document.createElement('canvas');
+    for(const limit of [1280,960,720,540]){
+      const scale=Math.min(1,limit/Math.max(img.naturalWidth,img.naturalHeight));
+      canvas.width=Math.max(1,Math.round(img.naturalWidth*scale));
+      canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='#fff';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      const photo=canvas.toDataURL('image/jpeg',0.79);
+      if(photo.startsWith('data:image/jpeg;base64,')&&photo.length<=680000)return photo;
+    }
+    throw Error('Фотография слишком большая.');
+  }finally{URL.revokeObjectURL(url)}
+}
 $('taskResultForm').onsubmit=async event=>{
   event.preventDefault();
   const form=event.target, button=form.querySelector('button[type=submit]')||form.querySelector('.primary');
@@ -334,7 +359,7 @@ $('taskResultForm').onsubmit=async event=>{
   try{
     const files=[...form.elements.photos.files];
     if(files.length>3)throw new Error('Выберите до трёх фотографий');
-    const photos=await Promise.all(files.map(compressSelfie));
+    const photos=await Promise.all(files.map(prepareAttachment));
     await api(`/api/private/tasks/${form.dataset.task}/action`,{
       method:'POST',body:JSON.stringify({action:'submit',text:form.elements.text.value,photos})
     });
