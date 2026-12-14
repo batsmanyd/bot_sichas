@@ -1832,11 +1832,17 @@ def telegram_webhook():
         web_app_url = PUBLIC_URL
         if start_payload.startswith(("login_", "invite_")):
             web_app_url = f"{PUBLIC_URL}/?handoff={quote(start_payload, safe='')}"
+        promo = re.fullmatch(r"src_(press|creator|ads)_([a-z0-9-]{1,24})_([a-z0-9-]{1,24})", start_payload)
+        if promo:
+            medium, source, campaign = promo.groups()
+            web_app_url = PUBLIC_URL + "/?" + urlencode({
+                "utm_source": source, "utm_medium": medium, "utm_campaign": campaign,
+            })
         try:
             if message_text.startswith("/start"):
                 telegram_api("sendMessage", {
                     "chat_id": chat_id,
-                    "text": "Откройте приложение «Сейчас» кнопкой ниже.",
+                    "text": "Кто рядом готов выпить кофе или прогуляться? Откройте «Сейчас», выберите занятие и посмотрите, кто свободен. Минск · 18+",
                     "reply_markup": {"inline_keyboard": [[{
                         "text": "Открыть приложение", "web_app": {"url": web_app_url},
                     }]]},
@@ -3830,14 +3836,27 @@ def admin_traffic():
     items = [{**item, "unique_visitors": len(item["unique_visitors"])} for item in grouped.values()]
     items.sort(key=lambda item: (-item["visits"], item["source"]))
     channels = {channel: {"visits": 0, "registrations": 0} for channel in ("press", "creator", "ads", "other")}
+    breakdown = {}
+    def bucket(source, channel, campaign):
+        return breakdown.setdefault((source, channel, campaign), dict(
+            source=source, channel=channel, campaign=campaign, visits=0, registrations=0, profiles=0))
     for visit in visits:
         channel = acquisition_channel(visit.medium)
+        bucket(visit.source, channel, visit.campaign)["visits"] += 1
         current = channels.setdefault(channel, {"visits": 0, "registrations": 0})
         current["visits"] += 1
-    for row in Acquisition.query.filter(Acquisition.created_at >= utcnow() - timedelta(days=days)):
+    cutoff = utcnow() - timedelta(days=days)
+    acquired = (db.session.query(Acquisition, UserProfile.user_id, ProfileSelfie.user_id)
+                .outerjoin(UserProfile, UserProfile.user_id == Acquisition.user_id)
+                .outerjoin(ProfileSelfie, ProfileSelfie.user_id == Acquisition.user_id)
+                .filter(Acquisition.created_at >= cutoff))
+    for row, profile_id, selfie_id in acquired:
+        stats = bucket(row.source, row.channel, row.campaign)
+        stats["registrations"] += 1
+        stats["profiles"] += int(bool(profile_id and selfie_id))
         current = channels.setdefault(row.channel, {"visits": 0, "registrations": 0})
         current["registrations"] += 1
-    return jsonify(days=days, channels=channels, total_visits=len(visits),
+    return jsonify(days=days, channels=channels, by_source=list(breakdown.values()), total_visits=len(visits),
                    unique_visitors=len({visit.visitor_hash for visit in visits}), items=items)
 
 
@@ -3940,8 +3959,24 @@ def ios_app_icon():
     return response
 
 
+@app.get("/legal.html")
+def legal_page():
+    from html import escape
+    host = urlparse(PUBLIC_URL).hostname or ""
+    operator = os.getenv("SICHAS_OPERATOR", "").strip()
+    if host.endswith(".cloudpub.ru"):
+        proxy = "CloudPub (передача HTTPS-трафика)"
+    elif host.endswith(".trycloudflare.com"):
+        proxy = "Cloudflare (передача HTTPS-трафика)"
+    else:
+        proxy = "поставщик доступа в интернет"
+    label = ("Оператор — " + escape(operator) + ".") if operator else "Приложение находится в режиме тестирования."
+    with open(os.path.join(BASE_DIR, "legal.html"), encoding="utf-8") as source:
+        body = source.read().replace("{{PROXY}}", proxy).replace("{{OPERATOR}}", label)
+    return Response(body, mimetype="text/html", headers={"Cache-Control": "no-store"})
+
+
 PUBLIC_FILES = {
-    "legal.html",
     "manifest.webmanifest",
     "favicon-32.png",
     "apple-touch-icon.png",

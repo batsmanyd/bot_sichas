@@ -1523,6 +1523,35 @@ class MvpFlowTest(unittest.TestCase):
         for key in ("press", "creator", "ads"):
             self.assertEqual(data["channels"][key], {"visits": 1, "registrations": 1})
 
+    def test_minsk_public_information(self):
+        from unittest.mock import patch
+        with patch.object(main, "PUBLIC_URL", "https://example.cloudpub.ru"), patch.dict(os.environ, {"SICHAS_OPERATOR": "A <B>"}):
+            body = self.first.get("/legal.html").get_data(as_text=True)
+            for value in ("CloudPub", "A &lt;B&gt;", "пока вы его не выключите"):
+                self.assertIn(value, body)
+            for value in ("Railway", "{{OPERATOR}}", "автоматически завершается через 60 минут"):
+                self.assertNotIn(value, body)
+
+    def test_minsk_campaign_buttons_and_attribution(self):
+        from unittest.mock import patch
+        sent = []
+        with patch.object(main, "BOT_TOKEN", "test"), patch.object(main, "telegram_api", lambda method, data: sent.append(data)):
+            for code in ("press_minsknews", "press_onliner", "creator_district", "ads_minsk"):
+                r = self.first.post("/telegram/webhook", json={"message": {
+                    "chat": {"id": 9}, "text": "/start src_" + code + "_minsk1"
+                }}, headers={"X-Telegram-Bot-Api-Secret-Token": main.TELEGRAM_WEBHOOK_SECRET})
+                self.assertEqual(r.status_code, 200)
+                url = sent[-1]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"]
+                channel, source = code.split("_")
+                self.assertEqual(url, main.PUBLIC_URL + "/?utm_source=" + source + "&utm_medium=" + channel + "&utm_campaign=minsk1")
+        self.login(self.first, 965)
+        for source in ("minsknews", "onliner"):
+            self.first.post("/api/traffic", json={"source":source,"medium":"press","campaign":"minsk1","visitor_id":"one-reader"})
+        with patch.object(main, "ADMIN_TELEGRAM_IDS", {"test-965"}):
+            result = self.first.get("/api/admin/traffic").json["by_source"]
+        counts = {row["source"]:row["registrations"] for row in result}
+        self.assertEqual(counts, {"minsknews":1, "onliner":0})
+
     def test_release_protects_api_profile_and_public_search_surface(self):
         from unittest.mock import patch
 

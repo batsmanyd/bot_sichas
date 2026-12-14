@@ -52,10 +52,11 @@
     </form><p id="organizerStatus" role="status"></p>
   </details>
   <details><summary>Источники привлечения</summary><div id="trafficMetrics" class="metrics"></div>
+    <div id="sourceDetails"></div><p>Переходы по кнопке из ответа бота. Первый источник учитывается в первые сутки после регистрации. Анкеты показывают, сколько из этих участников сейчас заполнили профиль.</p>
     <form id="trafficLinkForm" class="filters"><select aria-label="Канал" name="medium"><option value="press">СМИ</option><option value="creator">Блогеры</option><option value="ads">Реклама</option></select>
-      <input name="source" aria-label="Источник" placeholder="Источник" maxlength="60" pattern="[a-zA-Z0-9._-]+" required>
-      <input name="campaign" aria-label="Кампания" placeholder="Кампания" maxlength="80" pattern="[a-zA-Z0-9._-]+" required>
-      <button>Составить ссылку</button><input id="trafficLink" aria-label="Ссылка кампании" readonly>
+      <input name="source" aria-label="Источник" placeholder="Источник" maxlength="24" pattern="[a-zA-Z0-9\-]+" required>
+      <input name="campaign" aria-label="Кампания" placeholder="Кампания" maxlength="24" pattern="[a-zA-Z0-9\-]+" required>
+      <button>Ссылка для Telegram</button><input id="trafficLink" aria-label="Ссылка кампании" readonly>
     </form></details>
   <section class="filters">
     <select id="status"><option value="">Все статусы</option><option value="new">Новые</option><option value="in_progress">В работе</option><option value="confirmed">Подтверждённые</option><option value="dismissed">Отклонённые</option><option value="blocked">Заблокированные</option><option value="resolved">Завершённые</option><option value="auto_hidden">Автоскрытие</option></select>
@@ -81,6 +82,12 @@ async function moderate(action){if(!selected)return;let reason='Взято в р
 async function evidence(){try{const data=await api(`/api/admin/reports/${selected.id}/evidence`,{method:'POST',body:'{}'}),box=$('evidence');box.style.display='block';box.textContent=data.items.length?data.items.map(x=>`${new Date(x.created_at).toLocaleTimeString('ru-RU')} ${x.author}: ${x.text}`).join('\n'):'В выбранном временном окне сообщений нет'}catch(error){alert(error.message)}}
 async function loadTrafficMetrics(){
   const data=await api('/api/admin/traffic');
+  const rows=data.by_source.slice().sort((a,b)=>b.profiles-a.profiles||b.visits-a.visits);
+  $('sourceDetails').replaceChildren(...rows.map(row=>{
+    const p=document.createElement('p');
+    p.textContent=row.source+' / '+row.campaign+' · '+row.channel+' — визиты '+row.visits+', регистрации '+row.registrations+', анкеты '+row.profiles;
+    return p;
+  }));
   const labels={press:'СМИ',creator:'Блогеры',ads:'Реклама',other:'Прочие'};
   $('trafficMetrics').innerHTML=Object.entries(labels).map(([key,label])=>{
     const item=data.channels[key];
@@ -89,8 +96,8 @@ async function loadTrafficMetrics(){
 }
 $('trafficLinkForm').onsubmit=event=>{
   event.preventDefault();
-  const data=new FormData(event.target),url=new URL('/',location.origin);
-  for(const key of ['medium','source','campaign'])url.searchParams.set('utm_'+key,data.get(key).toLowerCase());
+  const data=new FormData(event.target),url=new URL('https://t.me/vmeste_rjadom_bot');
+  url.searchParams.set('start','src_'+['medium','source','campaign'].map(key=>data.get(key).toLowerCase()).join('_'));
   $('trafficLink').value=url.href;
   $('trafficLink').select();
 };
